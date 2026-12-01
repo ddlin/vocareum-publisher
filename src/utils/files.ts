@@ -5,7 +5,7 @@
  */
 
 import { promises as fs } from 'fs';
-import { constants as fsConstants } from 'fs';
+import { createReadStream, constants as fsConstants } from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import type { FileMap } from '../types/api';
@@ -225,24 +225,11 @@ export async function calculateDirectoryHash(
   excludePatterns: string[] = []
 ): Promise<string> {
   const filePaths = await listDirectoryFiles(dirPath, excludePatterns);
-
-  // Sort files by path for consistent hashing
-  const sortedPaths = filePaths.sort();
-
-  if (sortedPaths.length === 0) {
-    // Empty directory
-    return crypto.createHash('sha256').update('empty').digest('hex');
+  const entries: Array<[string, string]> = [];
+  for (const filePath of filePaths) {
+    entries.push([filePath, await hashFile(path.join(dirPath, filePath))]);
   }
-
-  // Calculate hash for each file
-  const fileHashes: string[] = [];
-  for (const filePath of sortedPaths) {
-    const fileHash = await hashFile(path.join(dirPath, filePath));
-    fileHashes.push(`${filePath}:${fileHash}`);
-  }
-
-  // Hash the concatenated file hashes
-  return crypto.createHash('sha256').update(fileHashes.join(':')).digest('hex');
+  return combineFileHashes(entries);
 }
 
 async function listDirectoryFiles(
@@ -278,7 +265,29 @@ function hashBytes(bytes: Buffer | string): string {
 }
 
 async function hashFile(filePath: string): Promise<string> {
-  return hashBytes(await fs.readFile(filePath));
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+/**
+ * Combine per-file hashes into a directory hash. Shared by the disk and
+ * in-memory paths so they cannot diverge.
+ *
+ * @param entries - `[relativePath, fileHash]` pairs in any order
+ */
+function combineFileHashes(entries: Array<[string, string]>): string {
+  if (entries.length === 0) {
+    return crypto.createHash('sha256').update('empty').digest('hex');
+  }
+  const parts = [...entries]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([relativePath, fileHash]) => `${relativePath}:${fileHash}`);
+  return crypto.createHash('sha256').update(parts.join(':')).digest('hex');
 }
 
 /**
@@ -289,14 +298,9 @@ async function hashFile(filePath: string): Promise<string> {
  * @returns SHA256 hash string
  */
 export function hashFileMap(files: Record<string, Buffer | string>): string {
-  const entries = Object.entries(files)
-    .map(([key, bytes]): [string, Buffer | string] => [key.split('/').join(path.sep), bytes])
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  if (entries.length === 0) {
-    return crypto.createHash('sha256').update('empty').digest('hex');
-  }
-  const parts = entries.map(([key, bytes]) => `${key}:${hashBytes(bytes)}`);
-  return crypto.createHash('sha256').update(parts.join(':')).digest('hex');
+  return combineFileHashes(
+    Object.entries(files).map(([key, bytes]): [string, string] => [key.split('/').join(path.sep), hashBytes(bytes)])
+  );
 }
 
 /**
