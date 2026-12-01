@@ -333,7 +333,7 @@ export interface ApiPartSettings {
   // Optional/advanced settings
   databricks_maxusers?: number;  // Max users for Databricks
   tags?: Record<string, string | number | boolean>;  // Tags object like {"average_lab_time": 300}
-  cleanup_time?: number;  // Container labs only
+  cleanup_time?: number;  // Stored on Vocareum Elite and VM Lab; ignored on Standard, Jupyter Elite, Basic (CLEANUP_TIME_IGNORED_LABTYPES)
 }
 
 /**

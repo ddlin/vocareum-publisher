@@ -120,8 +120,8 @@ export const KNOWN_PART_SETTING_KEYS: ReadonlySet<string> = new Set([
   'lab_interface',
   'databricks_maxusers',
   'tags',
-  // Probed 2026-11-10: stored on container labs (string or number in, string
-  // out); silently ignored on a Vocareum Standard part.
+  // String or number in, string out. Stored or ignored by labtype
+  // (CLEANUP_TIME_IGNORED_LABTYPES in core/reconciler.ts), probed 2026-11-10/17.
   'cleanup_time',
 ]);
 

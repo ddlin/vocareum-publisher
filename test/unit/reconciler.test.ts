@@ -1025,7 +1025,25 @@ describe('peer review and cleanup_time through reconcile (PR #9 round-3 review)'
     const part = plan.assignments[0].parts[0];
     expect(part.metadataChanged).toBe(true); // endlab differs
     expect(part.cleanupTimeIgnored).toBe(true);
-    expect(messages.join('\n')).toMatch(/cleanup_time 30 is not sent/);
+    expect(messages.join('\n')).toMatch(/cleanup_time 30 is not sent\. Vocareum ignores cleanup_time on Vocareum Standard parts; this part reads it back as 0\./);
+    expect(messages.join('\n')).not.toMatch(/container labs/);
+  });
+
+  it('S1: a Vocareum Elite part reading back 0 is sent, with no warning', async () => {
+    getPartMock.mockResolvedValue({
+      id: 'part-1', seqnum: '0', name: 'Part 1', deleted: '0', assignmentid: 'asn-1', courseid: '201303',
+      labtype: 'Vocareum Elite', cleanup_time: '0', endlab: false,
+    });
+    const plan = await reconcile(config({}, { cleanup_time: 30 }), client, undefined, { events: sink });
+    const part = plan.assignments[0].parts[0];
+    expect(part.metadataChanged).toBe(true);
+    expect(part.cleanupTimeIgnored).toBeUndefined();
+    expect(messages.join('\n')).not.toMatch(/cleanup_time 30 is not sent/);
+  });
+
+  it('S2: a Standard part whose only difference is cleanup_time plans no update', async () => {
+    const plan = await reconcile(config({}, { cleanup_time: 30 }), client, undefined, { events: sink });
+    expect(plan.assignments[0].parts[0].metadataChanged).toBe(false);
   });
 
   it('a null or empty cleanup_time readback is not treated as "reads back 0"', async () => {
