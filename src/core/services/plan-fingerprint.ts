@@ -34,6 +34,7 @@ function canonicalizeValue(value: unknown): unknown {
  * - assignment paths, assignmentIds, templateAssignmentIds, actions, settingsPayloads
  * - part paths, partIds, contentHashes, settingsPayloads, deletePaths,
  *   reconcileDeleteDirectories, rubricPlan, rubricReadFailed, blockedDirectories
+ *   (reason, check and detail), apiArchitecture, layoutSource
  *
  * Canonicalization:
  * 1. Sort assignments by path
@@ -79,9 +80,15 @@ export function semanticFingerprint(intent: PushIntent): string {
           // changes what executePush does, so it must shift the fingerprint.
           // Sorted by dir: the default comparator cannot order objects, so the
           // same blocks in another order would otherwise change the fingerprint.
+          // Each block whole: a changed check or detail is a different refusal.
           blockedDirectories: part.blockedDirectories
-            ? [...part.blockedDirectories].sort((a, b) => a.dir.localeCompare(b.dir) || a.reason.localeCompare(b.reason))
+            ? [...part.blockedDirectories]
+              .sort((a, b) => a.dir.localeCompare(b.dir) || a.reason.localeCompare(b.reason))
+              .map((block) => ({ dir: block.dir, reason: block.reason, check: block.check, detail: block.detail }))
             : undefined,
+          // Every upload and listing of the part goes through these paths.
+          apiArchitecture: part.apiArchitecture,
+          layoutSource: part.layoutSource,
         })),
     })),
   };

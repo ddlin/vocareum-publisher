@@ -369,7 +369,10 @@ export interface UploadResult {
   succeeded: string[];
   failed: Array<{ path: string; error: unknown }>;
   deleted?: string[];
+  /** `hashFileMap` of the map sent; for an upload that sent nothing, the disk's hash. */
   directoryHash: string;
+  /** False when nothing was sent (no included files): not a push-owned value. */
+  uploaded: boolean;
 }
 
 /**

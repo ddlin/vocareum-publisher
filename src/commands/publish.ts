@@ -271,6 +271,7 @@ async function publishCommandLocked(
               skipped: [],
               failed: [],
               contentState: { ...(config.publish_history?.[0]?.content_state) },
+              contentSource: { ...(config.publish_history?.[0]?.content_source) },
               summary: 'Cancelled by user',
             },
           };

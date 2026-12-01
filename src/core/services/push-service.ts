@@ -29,6 +29,7 @@ import { createPartLayoutResolver, emitLayoutUnproven } from '../part-layout';
 import { verifyDirectory, type VerifyOutcome } from '../layout-verification';
 import { resolveZipTimeoutMs } from '../../utils/zip-switches';
 import { warnEvent } from '../diagnostics';
+import { isTrusted, sourceOf } from '../provenance';
 import {
   assertConfinedToWorkspace,
   publishExcludePatterns,
@@ -261,6 +262,28 @@ export function blockedDirectoryMessage(
     `\`vocgit pull --batch --content --assignment ${assignment.name}\`.`;
 }
 
+/**
+ * The layout a part's intent carries. Push planning always sets it on update
+ * and create actions; without it (a reconcile run with no layout check) the
+ * configured architecture, else the labtype guess with a blank labtype stored
+ * as `container`, the paths `toApiDirPath` uses for it.
+ */
+function intentLayout(
+  config: Config,
+  partAction: Pick<PartAction, 'part' | 'apiArchitecture' | 'layoutSource'>,
+): Pick<PartIntent, 'apiArchitecture' | 'layoutSource'> {
+  if (partAction.apiArchitecture !== undefined && partAction.layoutSource !== undefined) {
+    return { apiArchitecture: partAction.apiArchitecture, layoutSource: partAction.layoutSource };
+  }
+  if (config.vocareum.architecture !== undefined) {
+    return { apiArchitecture: config.vocareum.architecture, layoutSource: 'config' };
+  }
+  return {
+    apiArchitecture: resolveArchitecture(undefined, partAction.part.settings?.labtype) ?? 'container',
+    layoutSource: 'unproven',
+  };
+}
+
 // ---------------------------------------------------------------------------
 // planPush — READ-ONLY
 // ---------------------------------------------------------------------------
@@ -484,6 +507,9 @@ export async function planPush(
     const parts: PartIntent[] = [];
     for (const partAction of action.parts) {
       if (partAction.type === 'skip') { continue; }
+      // Planning resolved the layout once; every read and upload of this part,
+      // here and in execution, uses it (spec "Push": execution never resolves L).
+      const layout = intentLayout(workingConfig, partAction);
 
       // Per-directory content hashes — real values using the same exclude
       // patterns the uploader will use, so plan-hash == post-upload hash.
@@ -568,13 +594,8 @@ export async function planPush(
                   action.assignment.assignment_id,
                   partAction.part.part_id,
                   dir,
-                  // Fall back to the part's labtype: no real config sets
-                  // vocareum.architecture, and without this an Elite part is
-                  // listed at /voc paths that cannot exist there.
-                  resolveArchitecture(
-                    workingConfig.vocareum.architecture,
-                    partAction.part.settings?.labtype,
-                  ),
+                  layout.apiArchitecture,
+                  layout.layoutSource,
                 ),
                 readLocalDirectory(localDirPath, effectiveExcludePatterns),
               ]);
@@ -586,10 +607,6 @@ export async function planPush(
             const localFileSet = new Set(Object.keys(localFiles));
             // Same screening as the uploader's relist, so the approved set is
             // what execution would delete (constraint 15).
-            const arch = resolveArchitecture(
-              workingConfig.vocareum.architecture,
-              partAction.part.settings?.labtype,
-            );
             let screened: Awaited<ReturnType<typeof screenExcludedDeletes>>;
             try {
               screened = await screenExcludedDeletes(
@@ -602,7 +619,8 @@ export async function planPush(
                   partAction.part.part_id as string,
                   dir,
                   entry,
-                  arch,
+                  layout.apiArchitecture,
+                  layout.layoutSource,
                 ),
               );
             } catch (err) {
@@ -641,6 +659,8 @@ export async function planPush(
         ...(partAction.blockedDirectories !== undefined
           ? { blockedDirectories: partAction.blockedDirectories.map((block) => ({ ...block })) }
           : {}),
+        apiArchitecture: layout.apiArchitecture,
+        layoutSource: layout.layoutSource,
       });
     }
 
@@ -763,6 +783,7 @@ export async function executePush(
       skipped: [],
       failed: [],
       contentState: {},
+      contentSource: {},
       summary: 'Dry run complete',
     };
   }
@@ -777,6 +798,7 @@ export async function executePush(
       skipped: [],
       failed: [],
       contentState: { ...lastHistory?.content_state },
+      contentSource: { ...lastHistory?.content_source },
       summary: 'No changes to push',
     };
   }
@@ -801,22 +823,33 @@ export async function executePush(
     skipped: [],
     failed: [],
     contentState: { ...lastHistory?.content_state },
+    // Carried like content_state: every write below writes or deletes the
+    // key's source in the same step (spec "Hash provenance", writer table).
+    contentSource: { ...lastHistory?.content_source },
     summary: '',
   };
 
   // Markers first: before anything below can `break assignmentLoop`, every
-  // refused asnlib gets push-incomplete. Keeping its old hash is not enough:
-  // after a --force-all refusal that hash may equal local, and an earlier abort
-  // would then leave asnlib never planned again. An incomplete-pull value is
-  // never overwritten: push-incomplete would make the next push upload the
-  // partly pulled directory with reset:1, deleting what the pull missed.
+  // refused asnlib with a trusted value gets push-incomplete (source `push`:
+  // push owes this upload). Keeping its old hash is not enough: after a
+  // --force-all refusal that hash may equal local, and an earlier abort would
+  // then leave asnlib never planned again. An untrusted value is left as it
+  // is, with its source, so it stays verifiable; an absent one stays absent
+  // (a new asnlib stays new and the guard decides again next push). An
+  // incomplete-pull value is never overwritten: push-incomplete would make the
+  // next push upload the partly pulled directory with reset:1, deleting what
+  // the pull missed.
   for (const assignmentIntent of plan.intent.assignments) {
     for (const partIntent of assignmentIntent.parts) {
       for (const block of partIntent.blockedDirectories ?? []) {
         if (block.reason !== 'container-asnlib') { continue; }
         const key = path.join(assignmentIntent.path, partIntent.path, block.dir);
-        if (result.contentState[key] === INCOMPLETE_PULL_MARKER) { continue; }
+        const currentValue = Object.hasOwn(result.contentState, key) ? result.contentState[key] : undefined;
+        if (currentValue === INCOMPLETE_PULL_MARKER) { continue; }
+        const layout = { source: partIntent.layoutSource, architecture: partIntent.apiArchitecture };
+        if (!isTrusted(currentValue, sourceOf(result.contentSource, key), layout)) { continue; }
         result.contentState[key] = PUSH_INCOMPLETE_MARKER;
+        result.contentSource[key] = 'push';
       }
     }
   }
@@ -1485,6 +1518,13 @@ export async function executePush(
           continue;
         }
         for (const dir of contentDirectories) {
+          // Defence in depth: the planner never plans a directory it blocked,
+          // whatever the reason. The block pass above already reported it with
+          // its blockedDirectoryMessage and failed the run; here it is only
+          // kept from reaching a reset:1 upload. Value and source stay as they are.
+          if (partIntent.blockedDirectories?.some((block) => block.dir === dir) === true) {
+            continue;
+          }
           // Defence in depth: the planner never plans a directory a partial
           // pull marked, but a reset:1 upload of one would delete every remote
           // file the pull missed, so the executor refuses it too.
@@ -1535,10 +1575,10 @@ export async function executePush(
                 ...(plannedDeletePaths !== undefined ? { plannedDeletePaths } : {}),
                 excludePatterns: effectiveExcludePatterns,
                 userExcludePatterns: userExcludePatterns(workingConfig),
-                architecture: resolveArchitecture(
-                  ctx.persistedConfig.vocareum.architecture,
-                  partAction.part.settings?.labtype,
-                ),
+                // The intent's layout, resolved once at planning; never the
+                // labtype guess again (spec "Push").
+                architecture: partIntent.apiArchitecture,
+                layoutSource: partIntent.layoutSource,
                 workspaceRoot,
               },
               events,
@@ -1549,7 +1589,10 @@ export async function executePush(
               // Never leave the previous hash: it may already equal the local
               // directory (a --force-all push), and then the next push would
               // never retry what failed here. See PUSH_INCOMPLETE_MARKER.
+              // Source `push`: only a trusted or verified directory reaches an
+              // upload, so the next push finishes this one without a read.
               result.contentState[dirKey] = PUSH_INCOMPLETE_MARKER;
+              result.contentSource[dirKey] = 'push';
               for (const failedFile of uploadRes.failed) {
                 result.failed.push({
                   type: 'file',
@@ -1561,6 +1604,14 @@ export async function executePush(
               if (abortOnError) { shouldAbort = true; break assignmentLoop; }
             } else {
               result.contentState[dirKey] = uploadRes.directoryHash;
+              if (uploadRes.uploaded === false) {
+                // Nothing was sent (no included files): the value is the
+                // disk's hash, not a push-owned one.
+                delete result.contentSource[dirKey];
+              } else {
+                // The hash of the map sent, every chunk accepted.
+                result.contentSource[dirKey] = 'push';
+              }
               partWasUpdated = true;
 
               for (const [relativePath, content] of Object.entries(localFiles)) {
@@ -1596,8 +1647,12 @@ export async function executePush(
           } catch (error) {
             events.emit({ level: 'error', message: `Failed to upload ${dir} for part ${partId}`, data: { error } });
             // A throw (e.g. a partial multi-chunk upload) leaves the directory in
-            // an unknown state: mark it so the next push re-plans it.
-            result.contentState[path.join(action.assignment.path, partAction.part.path, dir)] = PUSH_INCOMPLETE_MARKER;
+            // an unknown state: mark it so the next push re-plans it. The first
+            // chunk may already have sent reset:1, so the disk now holds part
+            // of this push: source `push`, retried without a read.
+            const failedKey = path.join(action.assignment.path, partAction.part.path, dir);
+            result.contentState[failedKey] = PUSH_INCOMPLETE_MARKER;
+            result.contentSource[failedKey] = 'push';
             result.failed.push({ type: 'file', id: `${partId}/${dir}`, error });
             result.success = false;
             if (abortOnError) { shouldAbort = true; break assignmentLoop; }
@@ -1644,6 +1699,7 @@ export async function executePush(
     published_by: userName,
     status: result.success ? 'success' : 'failed',
     content_state: result.contentState,
+    ...(Object.keys(result.contentSource).length > 0 ? { content_source: result.contentSource } : {}),
     settings_state: settingsState,
     file_size_state: fileSizeState,
     changes:

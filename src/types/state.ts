@@ -7,7 +7,7 @@
 import type { Assignment, Part, DirectoryType, Config } from './config';
 import type { RubricSyncPlan, RemoteRubric } from './api';
 import type { DirectoryBlockedReason } from '../core/diagnostics';
-import type { LayoutSource } from '../core/provenance';
+import type { ContentSource, LayoutSource } from '../core/provenance';
 
 /**
  * A directory push refuses to upload, and why. `dir` is the path within the
@@ -280,6 +280,12 @@ export interface PublishResult {
     assignments?: Partial<Assignment>[];
   };
   contentState: Record<string, string>;
+  /**
+   * Who produced each `contentState` value, keyed the same way. Starts from the
+   * previous entry's `content_source`; written or deleted beside every
+   * `contentState` write (spec "Hash provenance", writer table).
+   */
+  contentSource: Record<string, ContentSource>;
   summary: string;
 }
 
@@ -324,6 +330,8 @@ export interface UploadOptions {
   workspaceRoot?: string;
   /** Course workspace architecture — determines API path prefix for file listing */
   architecture?: 'elite' | 'container';
+  /** How `architecture` was established (the push intent's `layoutSource`). */
+  layoutSource?: LayoutSource;
   onProgress?: (progress: UploadProgress) => void;
 }
 

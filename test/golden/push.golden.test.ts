@@ -62,12 +62,14 @@ const { mockCalculateDirectoryHash, mockReadDirectory } = vi.hoisted(() => ({
   mockReadDirectory: vi.fn(),
 }));
 
-vi.mock('../../src/utils/files', () => ({
+vi.mock('../../src/utils/files', async () => ({
   pathExists: vi.fn().mockResolvedValue(true),
   readFile: vi.fn().mockResolvedValue('content'),
   ensureDirectory: vi.fn().mockResolvedValue(undefined),
   readDirectory: mockReadDirectory,
   calculateDirectoryHash: mockCalculateDirectoryHash,
+  // Real: the uploader hashes the file map it sent.
+  hashFileMap: (await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')).hashFileMap,
 }));
 
 // ── git mock ──────────────────────────────────────────────────────────────────

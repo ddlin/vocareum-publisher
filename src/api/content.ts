@@ -691,7 +691,11 @@ export async function uploadContent(
   partId: string,
   directory: DirectoryType,
   files: FileMap,
-  options?: { maxChunkBytes?: number }
+  options?: {
+    maxChunkBytes?: number;
+    /** How the part's layout was established; picks the invalid-target text. */
+    layoutSource?: LayoutSource;
+  }
 ): Promise<UploadResult> {
   const filePaths = Object.keys(files);
   // Explicit override wins over the env var, which wins over the default. Tests
@@ -793,7 +797,7 @@ export async function uploadContent(
     } catch (error) {
       // Vocareum refuses the target before applying anything, so this is not
       // a partial upload even mid-sequence (it can only happen on chunk 0).
-      const invalidTarget = invalidTargetMessage(error, directory);
+      const invalidTarget = invalidTargetMessage(error, directory, options?.layoutSource);
       if (invalidTarget !== undefined) {
         throw new APIError(invalidTarget, 400, error);
       }
@@ -828,7 +832,8 @@ export async function uploadContent(
   return {
     succeeded: filePaths,
     failed: [],
-    directoryHash: '', // Calculated by uploader after upload
+    directoryHash: '', // The uploader hashes the map it passed here
+    uploaded: true,
   };
 }
 

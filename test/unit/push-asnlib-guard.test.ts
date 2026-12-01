@@ -70,9 +70,11 @@ const OLD_SCRIPTS = 'c'.repeat(64);
 const OLD_ASNLIB = 'b'.repeat(64);
 
 /**
- * Every stored value as recorded by vocgit's own push: these tests are about
- * the asnlib guard, so push planning's layout check must trust the history
- * rather than verify it (reconciler-layout.test.ts covers that check).
+ * A hand-seeded history stands in for one vocgit's own push wrote: these tests
+ * are about the asnlib guard, so push planning's layout check must trust it
+ * rather than verify it (reconciler-layout.test.ts covers that check). Only
+ * `historyFor` applies it; a second push reads the sources the first one
+ * actually wrote.
  */
 function pushOwned(history: PublishHistory): PublishHistory {
   const keys = Object.keys(history.content_state ?? {});
@@ -190,7 +192,7 @@ function makeConfig(labs: Lab[], history?: PublishHistory, extra: Partial<Config
       ...(lab.template !== undefined ? { template_assignment_id: lab.template } : {}),
       parts: [{ part_id: lab.partId, path: 'part1', directories: lab.dirs ?? ['startercode', 'asnlib'] }],
     })) as Assignment[],
-    publish_history: history ? [pushOwned(history)] : [],
+    publish_history: history ? [history] : [],
     publish_options: {
       on_missing_id: 'skip',
       auto_commit: false,
@@ -228,10 +230,10 @@ async function historyFor(
       state[path.join(lab.path, 'part1', dir)] = await hashOf(config, lab.path, dir);
     }
   }
-  return {
+  return pushOwned({
     timestamp: '2026-11-01T00:00:00Z', commit_sha: 'x', published_by: 't', status: 'success',
     content_state: { ...state, ...overrides },
-  } as PublishHistory;
+  } as PublishHistory);
 }
 
 interface Run {
@@ -455,7 +457,9 @@ describe('S34: create path', () => {
     expect(part(run.plan, 1).blockedDirectories).toEqual([{ dir: 'asnlib', reason: 'container-asnlib' }]);
     expect(uploads).toEqual([{ partId: 'p2', dir: 'startercode' }]);
     expect(blockedEvents(run.events)[0].data).toEqual({ part_id: 'p2', directory: 'asnlib', reason: 'container-asnlib' });
-    expect(run.history?.content_state?.['lab2/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
+    // A new asnlib (no stored value) stays new: the next push plans it and the guard decides again.
+    expect(run.history?.content_state ?? {}).not.toHaveProperty('lab2/part1/asnlib');
+    expect(run.history?.content_source ?? {}).not.toHaveProperty('lab2/part1/asnlib');
   });
 
   it('S34: another configured part on Elite decides: uploaded', async () => {
@@ -512,7 +516,9 @@ describe('S34: create path', () => {
     expect(uploads).toEqual([{ partId: 'p1', dir: 'startercode' }]);
     const [blocked] = blockedEvents(first.events);
     expect(blocked.message).toBe(`Not pushing \`lab1/part1/asnlib\`: ${NO_PART_MESSAGE}.`);
-    expect(first.history?.content_state?.['lab1/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
+    // A new asnlib stays new (no marker): the next push plans it again.
+    expect(first.history?.content_state ?? {}).not.toHaveProperty('lab1/part1/asnlib');
+    expect(first.history?.content_source).toEqual({ 'lab1/part1/startercode': 'push' });
   });
 
   it('S34: no configured part, then a second push on an Elite course: uploaded', async () => {
@@ -535,7 +541,7 @@ describe('S34: create path', () => {
     const second = await push(makeConfig(labs, first.history));
     expect(asnlibUploads()).toEqual([]);
     expect(blockedEvents(second.events)[0].message).toBe(`Not pushing \`lab1/part1/asnlib\`: ${ALIAS_MESSAGE}`);
-    expect(second.history?.content_state?.['lab1/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
+    expect(second.history?.content_state ?? {}).not.toHaveProperty('lab1/part1/asnlib');
   });
 });
 
@@ -909,7 +915,8 @@ describe('--sync-deletes with a refused asnlib (Container course)', () => {
     expect(otherRequests).toEqual([]);
     expect(syncCalls.map((c) => [c.partId, c.dir, c.options.syncDeletes])).toEqual([['p2', 'startercode', true]]);
     expect(blockedEvents(run.events)[0].data).toEqual({ part_id: 'p2', directory: 'asnlib', reason: 'container-asnlib' });
-    expect(run.history?.content_state?.['lab2/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
+    // New asnlib: no marker (it stays new).
+    expect(run.history?.content_state ?? {}).not.toHaveProperty('lab2/part1/asnlib');
   });
 });
 
