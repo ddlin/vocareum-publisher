@@ -84,7 +84,7 @@ describe('a malformed --json invocation still gets exactly one document', () => 
 });
 
 describe('envelope schema version', () => {
-  it('envelope schema_version is 1.1, including usage-error documents', () => {
+  it('envelope schema_version is 1.2, including usage-error documents', () => {
     let stdout = '';
     try {
       execFileSync(TSX, [CLI, 'bogus-command', '--json'], { cwd: process.cwd(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -93,6 +93,6 @@ describe('envelope schema version', () => {
     }
     const doc = JSON.parse(stdout.trim()) as { schema_version: string; error: { code: string } };
     expect(doc.error.code).toBe('usage');
-    expect(doc.schema_version).toBe('1.1');
+    expect(doc.schema_version).toBe('1.2');
   });
 });

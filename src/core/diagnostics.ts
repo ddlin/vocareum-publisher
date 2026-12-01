@@ -47,6 +47,8 @@ export const DIAGNOSTIC_SEVERITY = {
   zip_not_used: 'warn',
   directory_blocked: 'error',
   exclude_pattern_names_directory: 'warn',
+  layout_unproven: 'warn',
+  directory_outside_layout: 'warn',
 } as const satisfies Record<string, 'warn' | 'error'>;
 
 export const DIAGNOSTIC_CODES = [
@@ -67,6 +69,8 @@ export const DIAGNOSTIC_CODES = [
   'zip_not_used',
   'directory_blocked',
   'exclude_pattern_names_directory',
+  'layout_unproven',
+  'directory_outside_layout',
 ] as const;
 
 export type DiagnosticCode = typeof DIAGNOSTIC_CODES[number];
@@ -117,7 +121,7 @@ export const ZIP_NOT_USED_REASONS = [
 export type ZipNotUsedReason = typeof ZIP_NOT_USED_REASONS[number];
 
 /** Why push refused a directory. */
-export const DIRECTORY_BLOCKED_REASONS = ['incomplete-pull', 'container-asnlib'] as const;
+export const DIRECTORY_BLOCKED_REASONS = ['incomplete-pull', 'container-asnlib', 'layout-unverified'] as const;
 
 export type DirectoryBlockedReason = typeof DIRECTORY_BLOCKED_REASONS[number];
 
