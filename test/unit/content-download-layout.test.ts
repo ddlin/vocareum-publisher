@@ -357,7 +357,9 @@ describe('layout-aware messages', () => {
   it.each(['config', 'part'] as const)('directory_unreachable with a %s layout drops the labtype hint and carries layout_source', async (source) => {
     const r = await read(new FakeVocareumTree(), ['scripts'], { zip: false, layoutSource: source });
     const [event] = unreachable(r.events);
-    expect(event.message).toContain('Directory "/voc/scripts" does not exist on part');
+    expect(event.message).toContain('Vocareum reports directory "/voc/scripts" absent on part');
+    // Whether absent counts as empty is the caller's decision (pull may leave it unread).
+    expect(event.message).not.toContain('treated as empty');
     expect(event.message).not.toMatch(/lab ?type/i);
     expect(event.data).toEqual({ part_id: PART, api_path: '/voc/scripts', directory: 'scripts', layout_source: source });
   });

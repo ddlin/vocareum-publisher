@@ -208,21 +208,14 @@ function layoutResolverFor(ctx: PullContext): PartLayoutResolver {
   );
 }
 
-/** Labels each resolver has already reported in a `layout_unproven` warning. */
-const reportedUnproven = new WeakMap<PartLayoutResolver, Set<string>>();
-
 /**
- * Emits `layout_unproven` for the parts not yet reported through this
- * resolver: inspection reports drift parts; apply reports only parts an
- * import resolved afterwards.
+ * `layout_unproven` is once per run (spec "Diagnostics and messages"): the
+ * command emits it after apply from the resolver it shares with inspection and
+ * apply. A service run without the command's resolver owns its listings, so it
+ * reports its own unproven parts.
  */
-function emitNewLayoutUnproven(events: EventSink, resolver: PartLayoutResolver): void {
-  const reported = reportedUnproven.get(resolver) ?? new Set<string>();
-  reportedUnproven.set(resolver, reported);
-  const fresh = resolver.unproven().filter((p) => !reported.has(p.label));
-  if (fresh.length === 0) { return; }
-  for (const p of fresh) { reported.add(p.label); }
-  emitLayoutUnproven(events, { ...resolver, unproven: () => fresh });
+function emitOwnLayoutUnproven(ctx: PullContext, resolver: PartLayoutResolver): void {
+  if (ctx.partLayouts === undefined) { emitLayoutUnproven(ctx.events, resolver); }
 }
 
 export function slugify(name: string): string {
@@ -1758,7 +1751,7 @@ export async function inspectPull(
       layouts,
     );
   }
-  emitNewLayoutUnproven(events, layouts);
+  emitOwnLayoutUnproven(ctx, layouts);
 
   return {
     orphans: plan.orphanedInVocareum,
@@ -2224,8 +2217,7 @@ export async function applyPull(
     }
   }
 
-  // Imports resolved their parts after inspection reported its own.
-  emitNewLayoutUnproven(events, layouts);
+  emitOwnLayoutUnproven(ctx, layouts);
 
   // ── Write config updates ──────────────────────────────────────────────────
   const hasChanges = newAssignments.length > 0 ||

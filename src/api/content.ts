@@ -1565,7 +1565,7 @@ async function listDirectory(
             level: 'warn',
             code: 'directory_unreachable',
             message:
-              `Directory "${apiDirPath}" does not exist on part ${partId} — treated as empty. ` +
+              `Vocareum reports directory "${apiDirPath}" absent on part ${partId}. ` +
               directoryUnreachableHint(layoutSource),
             data: layoutSource === undefined
               ? { part_id: partId, api_path: apiDirPath, directory }
