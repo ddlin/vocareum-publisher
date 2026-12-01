@@ -5,7 +5,7 @@
  */
 
 import { promises as fs } from 'fs';
-import { createReadStream, constants as fsConstants } from 'fs';
+import { constants as fsConstants } from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import type { FileMap } from '../types/api';
@@ -272,14 +272,31 @@ async function listDirectoryFiles(
   return result;
 }
 
+/** SHA-256 hex of a file's bytes; the one per-file digest both hash paths use. */
+function hashBytes(bytes: Buffer | string): string {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
 async function hashFile(filePath: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    const stream = createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('error', reject);
-    stream.on('end', () => resolve(hash.digest('hex')));
-  });
+  return hashBytes(await fs.readFile(filePath));
+}
+
+/**
+ * Hash an in-memory directory exactly as {@link calculateDirectoryHash} hashes
+ * it on disk, so a hash of the file map a push sent equals a later disk hash.
+ *
+ * @param files - Directory-relative path to bytes; keys may use `/`
+ * @returns SHA256 hash string
+ */
+export function hashFileMap(files: Record<string, Buffer | string>): string {
+  const entries = Object.entries(files)
+    .map(([key, bytes]): [string, Buffer | string] => [key.split('/').join(path.sep), bytes])
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (entries.length === 0) {
+    return crypto.createHash('sha256').update('empty').digest('hex');
+  }
+  const parts = entries.map(([key, bytes]) => `${key}:${hashBytes(bytes)}`);
+  return crypto.createHash('sha256').update(parts.join(':')).digest('hex');
 }
 
 /**
