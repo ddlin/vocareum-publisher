@@ -938,7 +938,7 @@ vocgit --version --json | jq .resolved_from     # which binary am I running?
 
 | field | notes |
 |---|---|
-| `schema_version` | **string**, versions the envelope (`"1.1"`; `"1.0"` before `exclude_pattern_names_directory` was added) |
+| `schema_version` | **string**, versions the envelope (`"1.2"`; `"1.1"` before the layout codes and `layout-unverified` were added, `"1.0"` before `exclude_pattern_names_directory`) |
 | `command` | `pull` · `push` · `status` · `validate` · `fix`; `null` when the invocation named no command vocgit recognises |
 | `generated_at` | ISO-8601 timestamp, always present |
 | `result` | `applied` · `partial` · `reported` · `no-op` · `failed` |
@@ -967,7 +967,7 @@ summary. `error` is `null` for `applied`, `reported` and `no-op`.
 > **Migrating from `status --json` before this release:** the report used to be
 > the top-level object with a numeric `schema_version: 1`. It now lives in
 > `payload`, versioned by `payload.payload_schema_version: 2`; the top-level
-> `schema_version` is the envelope string (`"1.1"` now).
+> `schema_version` is the envelope string (`"1.2"` now).
 
 ### Exit codes
 
@@ -1064,9 +1064,11 @@ Pull and push also report these, with structured `data`:
 |------|----------|--------|---------|
 | `zip_not_used` | warn | `part_id`, `directory`, `reason`, `quarantined` | A directory was pulled file by file although zip is on. `quarantined` is true when this rejection stopped zip for the rest of the part |
 | `directory_blocked` | error | `part_id`, `directory`, `reason` | Push refused to upload a directory |
+| `layout_unproven` | warn | `parts` (each `{ path, reason }`) | vocgit could not list a part's workspace root, so it guessed that part's API paths from its labtype. Emitted once per run |
+| `directory_outside_layout` | warn | `path`, `directory`, `architecture` | Pull: Vocareum reports a configured directory absent, and the part's own layout does not have it (for example `docs` on an Elite part). The directory was not read |
 | `exclude_pattern_names_directory` | warn | `pattern`, `directory`, `suggestion` | An `exclude_patterns` entry starts with, or is, a synced directory name. `suggestion` is the pattern to write instead, or `null` when the entry is only the directory name |
 
-`directory_blocked` reasons: `incomplete-pull` (the last pull could not download every file, so uploading would delete them on Vocareum) and `container-asnlib` (see "Push and `asnlib`").
+`directory_blocked` reasons: `incomplete-pull` (the last pull could not download every file, so uploading would delete them on Vocareum), `container-asnlib` (see "Push and `asnlib`") and `layout-unverified` (the directory's stored hash could not be shown to describe Vocareum's copy; see "Layout check after upgrading").
 
 `zip_not_used` reasons:
 
@@ -1103,10 +1105,82 @@ Push does not upload `asnlib` unless the course root is positively Elite (it lis
 
 If vocgit cannot tell, it refuses too, and says what it saw (for example, a failed root listing or an unrecognised root). After a failed root listing, the message names the part whose root it listed (the first configured part, when the assignment is new), says `asnlib` was refused this time, and says the next push checks again. If that part no longer exists on Vocareum, fix or remove it in `vocareum.yaml`. An unrecognised root is refused on every push until vocgit recognises it, and the message asks you to report that root listing. For the first assignment of a new repo, no part exists yet to check. The message says the next push checks the new part. Then `asnlib` is uploaded only if the course is Elite.
 
-- A refused `asnlib` is marked `push-incomplete` and planned again on the next push. The run reports `partial` and exits 6.
+- A refused `asnlib` that has been pushed before is marked `push-incomplete` and planned again on the next push; one that has never been pushed is not marked. `asnlib/publicdata` is a Vocareum-managed link and is not treated as a pull failure. The run reports `partial` and exits 6.
 - The plan summary always lists blocked directories with their reason, including a directory blocked by an incomplete pull.
 - `vocgit status` does not run this check, and still shows a changed `asnlib` as needing publish.
 - The copy Vocareum makes from a template when you create an assignment is not refused.
+
+### Layout check after upgrading
+
+Which API paths a part uses (`/resource/<dir>` or `/voc/<dir>`) follows the
+part's own workspace, not its labtype. When `vocareum.architecture` is not set,
+vocgit lists each part's workspace root and uses what it finds. If it cannot
+list that root it falls back to a guess from the labtype and warns
+(`layout_unproven`). Setting `vocareum.architecture` forces one architecture for
+every part.
+
+Older versions could store a hash for a directory they had read through the wrong
+path. Before a push replaces a directory (its first upload chunk clears it), vocgit
+now checks that the directory's stored hash is known to describe what Vocareum holds.
+A hash written by a push of this version, or by a complete pull of the right
+path, is trusted. Every other hash is checked on the first push that would
+upload the directory, against Vocareum's copy, read as a zip download (this check
+does not depend on `VOCAREUM_PULL_ZIP`). If the copies match, the push
+continues and the directory is trusted from then on. If they do not match, or
+the check cannot run, vocgit refuses that directory (`directory_blocked`, reason
+`layout-unverified`) and the run reports `partial` (exit 6); other directories
+still go. History entries record where each directory's hash came from in
+`content_source`, and the stored hash is the hash of the files actually sent.
+
+What to do with a refused directory:
+
+- **"Vocareum's copy does not match"**, or a `push-incomplete` from an older
+  version with nothing to compare against: run
+  `vocgit pull --content --assignment <name>` and review what it changes
+  (interactive, or `--batch` in CI as before). The pull records Vocareum's copy.
+  If that read came from the zip and no `exclude_patterns` are set, the directory
+  is trusted afterwards; otherwise the next push checks it again. If you changed
+  files on both sides, copy your local changes aside, pull, put them back, then
+  push.
+- **A directory Vocareum does not have** (typically `docs`, `data` or `private`
+  on a part whose workspace has none of them, for example in an Elite course):
+  pull cannot read it, reports `directory_outside_layout`, and the run is
+  partial. Remove the name from that part's `directories` in `vocareum.yaml`.
+  Nothing is uploaded or deleted for it.
+- **"Could not read Vocareum's copy as a zip"**: retry later; a refusal caused
+  by a limit of the check can clear once another directory has uploaded. If it
+  keeps failing, compare the local directory with the part's files as Vocareum's
+  **web interface** shows them, not with a file-by-file pull, which can read a
+  stale copy. Only then assert the local copy by setting
+  `content_source["<key>"]: push` in the newest `publish_history` entry of
+  `vocareum.yaml` (the key is in the refusal message). The next push of a change
+  to that directory uploads it with `reset: 1`, deleting whatever else is there.
+
+Pull also changed. A directory the API reports as absent is read as empty only
+when the part's layout is proven and the directory belongs to it. Otherwise it
+is **unread**: nothing local is deleted, no hash is stored, and the run reports
+`partial` (exit 6). With `vocareum.architecture` set, every absent directory is
+unread, so a pull that older versions reported as success can now report
+`partial`. An empty directory that Vocareum lists successfully is still empty.
+
+Known limits of the check:
+
+- Files whose names start with `.` are not visible to vocgit on Vocareum, so it
+  cannot compare them, and a push's `reset: 1` removes any that your repository
+  lacks. A local dot-named file in Git (not excluded by `exclude_patterns`) makes
+  the check refuse the directory.
+- The check can refuse a directory whose bytes match. Examples: two directories
+  of one part whose zip archives are identical (the second is refused until the
+  first has uploaded), a path nested deeper than the download limit (10), a
+  directory over the download budgets (5000 files, 100 MiB per file, 500 MiB
+  total), a remote symlink stored as a link, or a remote file Vocareum serves
+  as empty. These refuse safely; use the steps above.
+- A remote change made between planning and upload (for example while the
+  confirmation prompt is open) is not seen.
+- `vocgit status` does not list workspace roots, so it cannot tell whether a
+  push will upload or refuse a directory.
+- A wrong `vocareum.architecture` whose wrong path happens to list successfully
+  is believed. Prefer leaving it unset.
 
 ### Which build am I running?
 
