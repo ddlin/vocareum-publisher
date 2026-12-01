@@ -63,6 +63,8 @@ export interface ZipDirectoryArgs {
   isMissingDirectory: (error: unknown, apiDirPath: string) => boolean;
   /** The walk's per-entry logic for one directory, restricted to the `only` names. */
   walk: (relativePath: string, depth: number, preListed: FileInfo[], only: ReadonlySet<string>) => Promise<void>;
+  /** A zip-only read (push verification): a miss is never walked, so the warning must not say it is. */
+  zipOnly?: boolean;
 }
 
 /** One trailing `/` removed: the normalisation every zip-path rule uses (spec step 5). */
@@ -131,7 +133,8 @@ export async function tryZipDirectory(
   const notUsed = (reason: ZipNotUsedReason, quarantines: boolean): { walk: ZipNotUsedReason } => {
     if (quarantines) { state.quarantined = true; }
     client.events.emit(warnEvent(
-      `Not using the zip download for ${directory}/ of part ${partId} (${reason}); downloading it file by file`,
+      `Not using the zip download for ${directory}/ of part ${partId} (${reason}); ` +
+        (args.zipOnly === true ? 'vocgit cannot check it without the zip' : 'downloading it file by file'),
       zipNotUsedDiagnostic(partId, directory, reason, quarantines),
     ));
     return { walk: reason };

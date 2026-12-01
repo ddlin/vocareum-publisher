@@ -250,9 +250,19 @@ export function blockedDirectoryMessage(
         'so it cannot check the directory before replacing it. Retry later; if it keeps failing, see ' +
         '\'Layout check after upgrading\' in the README.';
     }
-    return `Not pushing ${dirKey}: Vocareum's copy does not match what vocgit last recorded for it ` +
+    const base = `Not pushing ${dirKey}: Vocareum's copy does not match what vocgit last recorded for it ` +
       `(key \`${dirKey}\`). Uploading would replace Vocareum's copy and delete files that are only there. ` +
       `Run \`vocgit pull --content --assignment ${assignment.name}\` and review the differences first.`;
+    // Pull cannot clear these two on its own, so say what will.
+    if (block.detail === 'absent') {
+      return base + ' Vocareum reports this directory absent for this part, so pull cannot record it either: ' +
+        'if the part does not have it, remove it from this part\'s `directories` in vocareum.yaml; ' +
+        'if it should, check `vocareum.architecture`.';
+    }
+    if (block.detail === 'nothing to compare') {
+      return base + ' vocgit has no hash for it that a push or a complete read recorded.';
+    }
+    return base;
   }
   // Uploading uses reset:1, which clears the directory on Vocareum first:
   // pushing a partially-pulled directory would delete every remote file
@@ -833,21 +843,26 @@ export async function executePush(
   // refused asnlib with a trusted value gets push-incomplete (source `push`:
   // push owes this upload). Keeping its old hash is not enough: after a
   // --force-all refusal that hash may equal local, and an earlier abort would
-  // then leave asnlib never planned again. An untrusted value is left as it
-  // is, with its source, so it stays verifiable; an absent one stays absent
-  // (a new asnlib stays new and the guard decides again next push). An
-  // incomplete-pull value is never overwritten: push-incomplete would make the
-  // next push upload the partly pulled directory with reset:1, deleting what
-  // the pull missed.
+  // then leave asnlib never planned again. On update an untrusted value is
+  // left as it is, with its source, so it stays verifiable. On create any
+  // retained value is rewritten: the target is a fresh template clone the
+  // upload is meant to replace, and a retained hash equal to local would
+  // otherwise skip asnlib on every later push (final review I1). An absent
+  // value stays absent (a new asnlib stays new and the guard decides again
+  // next push). An incomplete-pull value is never overwritten: push-incomplete
+  // would make the next push upload the partly pulled directory with reset:1,
+  // deleting what the pull missed.
   for (const assignmentIntent of plan.intent.assignments) {
     for (const partIntent of assignmentIntent.parts) {
       for (const block of partIntent.blockedDirectories ?? []) {
         if (block.reason !== 'container-asnlib') { continue; }
         const key = path.join(assignmentIntent.path, partIntent.path, block.dir);
         const currentValue = Object.hasOwn(result.contentState, key) ? result.contentState[key] : undefined;
-        if (currentValue === INCOMPLETE_PULL_MARKER) { continue; }
-        const layout = { source: partIntent.layoutSource, architecture: partIntent.apiArchitecture };
-        if (!isTrusted(currentValue, sourceOf(result.contentSource, key), layout)) { continue; }
+        if (currentValue === undefined || currentValue === INCOMPLETE_PULL_MARKER) { continue; }
+        if (assignmentIntent.action !== 'create') {
+          const layout = { source: partIntent.layoutSource, architecture: partIntent.apiArchitecture };
+          if (!isTrusted(currentValue, sourceOf(result.contentSource, key), layout)) { continue; }
+        }
         result.contentState[key] = PUSH_INCOMPLETE_MARKER;
         result.contentSource[key] = 'push';
       }

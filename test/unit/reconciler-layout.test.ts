@@ -570,6 +570,25 @@ describe('layout-unverified messages', () => {
     );
   });
 
+  const mismatchBase =
+    `Not pushing ${k}: Vocareum's copy does not match what vocgit last recorded for it (key \`${k}\`). ` +
+    'Uploading would replace Vocareum\'s copy and delete files that are only there. ' +
+    'Run `vocgit pull --content --assignment Lab One` and review the differences first.';
+
+  it('final review M2: mismatch, detail absent → says pull cannot record it either and what to fix', () => {
+    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'mismatch', detail: 'absent' })).toBe(
+      mismatchBase +
+      ' Vocareum reports this directory absent for this part, so pull cannot record it either: if the part does not have it, ' +
+      'remove it from this part\'s `directories` in vocareum.yaml; if it should, check `vocareum.architecture`.',
+    );
+  });
+
+  it('final review M2: mismatch, detail nothing to compare → says no hash was recorded by a push or a complete read', () => {
+    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'mismatch', detail: 'nothing to compare' })).toBe(
+      mismatchBase + ' vocgit has no hash for it that a push or a complete read recorded.',
+    );
+  });
+
   it('layout unknown', () => {
     expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'layout-unknown', detail: 'the course root listing failed: boom' })).toBe(
       `Not pushing ${k}: vocgit could not list this part's workspace (the course root listing failed: boom), ` +

@@ -545,6 +545,50 @@ describe('S34: create path', () => {
   });
 });
 
+describe('final review I1: create with retained asnlib history and no evidence part', () => {
+  /** A repo moved to a new course: IDs reset, history kept (legacy: no sources). */
+  async function movedRepoWorld(asnlibValue: (local: string) => string): Promise<Config> {
+    await writeFiles('lab1/part1', { 'startercode/main.py': 'a\n', 'asnlib/g.py': 'a\n' });
+    m.copyAssignment.mockResolvedValue({ assignment_id: 'a1', parts: [{ part_id: 'p1', seqnum: '0' }] });
+    const fresh: Lab[] = [{ path: 'lab1', assignmentId: null, partId: null, template: 'tmpl-9' }];
+    remoteFrom(fresh);
+    const config = makeConfig(fresh);
+    const history = {
+      timestamp: '2026-11-01T00:00:00Z', commit_sha: 'x', published_by: 't', status: 'success',
+      content_state: {
+        'lab1/part1/startercode': await hashOf(config, 'lab1', 'startercode'),
+        'lab1/part1/asnlib': asnlibValue(await hashOf(config, 'lab1', 'asnlib')),
+      },
+    } as PublishHistory;
+    return makeConfig(fresh, history);
+  }
+
+  it('I1: a retained legacy asnlib hash equal to local is rewritten to push-incomplete/push; the next push (update, Elite) uploads it', async () => {
+    const config = await movedRepoWorld((local) => local);
+    const first = await push(config);
+    expect(asnlibUploads()).toEqual([]);
+    expect(blockedEvents(first.events)[0].message).toBe(`Not pushing \`lab1/part1/asnlib\`: ${NO_PART_MESSAGE}.`);
+    expect(first.history?.content_state?.['lab1/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
+    expect(first.history?.content_source?.['lab1/part1/asnlib']).toBe('push');
+
+    const labs: Lab[] = [{ path: 'lab1', assignmentId: 'a1', partId: 'p1' }];
+    remoteFrom(labs);
+    uploads = [];
+    rootBody = pagesOf(ELITE);
+    const second = await push(makeConfig(labs, first.history));
+    expect(asnlibUploads()).toEqual([{ partId: 'p1', dir: 'asnlib' }]);
+    expect(second.result.success).toBe(true);
+  });
+
+  it('I1: a retained incomplete-pull asnlib on create is left as incomplete-pull', async () => {
+    const config = await movedRepoWorld(() => INCOMPLETE_PULL_MARKER);
+    const first = await push(config);
+    expect(asnlibUploads()).toEqual([]);
+    expect(first.history?.content_state?.['lab1/part1/asnlib']).toBe(INCOMPLETE_PULL_MARKER);
+    expect(first.history?.content_source ?? {}).not.toHaveProperty('lab1/part1/asnlib');
+  });
+});
+
 describe('create path and incomplete-pull markers (review: Codex F1)', () => {
   /** lab1 exists (the evidence part); lab2 is recreated from the template, with both directories marked by a partial pull. */
   async function markedCreateWorld(): Promise<{ labs: Lab[]; config: Config }> {

@@ -222,6 +222,31 @@ describe('walkFetchedDirectories: bytes that came from ?filename=', () => {
 });
 
 describe('zipOnly: never a whole-directory walk', () => {
+  it('final review M1: under zipOnly the zip_not_used text does not claim a file-by-file download', async () => {
+    const tree = new FakeVocareumTree().file('/voc/startercode/a.txt', 'a');
+    const state = newZipPartState();
+    state.quarantined = true;
+    const r = await read(tree, ['startercode'], { zipOnly: true, zipState: state });
+    const messages = r.events.filter((e) => e.code === 'zip_not_used').map((e) => e.message);
+    expect(messages).toEqual([
+      `Not using the zip download for startercode/ of part ${PART} (quarantined); vocgit cannot check it without the zip`,
+    ]);
+    expect(zipNotUsed(r.events)).toEqual([
+      { part_id: PART, directory: 'startercode', reason: 'quarantined', quarantined: false },
+    ]);
+  });
+
+  it('final review M1: without zipOnly the text still says file by file', async () => {
+    const tree = new FakeVocareumTree().file('/voc/startercode/a.txt', 'a');
+    const state = newZipPartState();
+    state.quarantined = true;
+    const r = await read(tree, ['startercode'], { zipState: state });
+    const messages = r.events.filter((e) => e.code === 'zip_not_used').map((e) => e.message);
+    expect(messages).toEqual([
+      `Not using the zip download for startercode/ of part ${PART} (quarantined); downloading it file by file`,
+    ]);
+  });
+
   it('S37: a quarantined state → notUsed "quarantined", no start, no ?filename= request', async () => {
     const tree = new FakeVocareumTree().file('/voc/startercode/a.txt', 'a');
     const state = newZipPartState();

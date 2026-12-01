@@ -517,6 +517,9 @@ export interface PullResult {
   contentPulled: number;
   /** Files that imports could not download (see ImportResult.missingFiles). */
   filesNotDownloaded: number;
+  /** Directories imports did not read because Vocareum reports them absent
+   *  (recorded as incomplete-pull). Not counted in `filesNotDownloaded`. */
+  directoriesNotRead: number;
   /** Imports that threw (e.g. a download safety limit, an unlistable root
    *  directory) and were not saved. Distinct from `skipped`, which counts
    *  orphans the user chose not to import. */
@@ -1796,6 +1799,7 @@ export async function applyPull(
     settingsPulled: 0,
     contentPulled: 0,
     filesNotDownloaded: 0,
+    directoriesNotRead: 0,
     importsFailed: 0,
     hashesRefreshed: 0,
   };
@@ -1870,12 +1874,22 @@ export async function applyPull(
           if (missingFiles.length > 0) {
             // Saved so the user keeps what did arrive, but never shown as a
             // clean success: this is the line a 1,386-file loss hid behind.
-            result.filesNotDownloaded += missingFiles.length;
+            // An unread directory is not a file: count and say it apart.
+            const unreadDirs = missingFiles.filter((f) => f.reason === UNREAD_IMPORT_REASON).length;
+            const fileMisses = missingFiles.length - unreadDirs;
+            result.filesNotDownloaded += fileMisses;
+            result.directoriesNotRead += unreadDirs;
             importMisses.push(...missingFiles);
+            const what: string[] = [];
+            if (fileMisses > 0) {
+              what.push(`${fileMisses} file${fileMisses === 1 ? '' : 's'} could not be downloaded`);
+            }
+            if (unreadDirs > 0) {
+              what.push(`${unreadDirs} director${unreadDirs === 1 ? 'y' : 'ies'} Vocareum reports absent were not read`);
+            }
             events.emit({
               level: 'warn',
-              message: `Imported "${orphan.name}" to ${finalDirName}/ INCOMPLETE: ` +
-                `${missingFiles.length} file${missingFiles.length === 1 ? '' : 's'} could not be downloaded`,
+              message: `Imported "${orphan.name}" to ${finalDirName}/ INCOMPLETE: ${what.join('; ')}`,
             });
           } else {
             events.emit({ level: 'success', message: `Imported "${orphan.name}" to ${finalDirName}/` });

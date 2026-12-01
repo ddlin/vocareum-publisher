@@ -11,6 +11,7 @@ describe('pull outcome mapping', () => {
     settingsPulled: 0,
     contentPulled: 0,
     filesNotDownloaded: 0,
+    directoriesNotRead: 0,
     importsFailed: 0,
     hashesRefreshed: 0,
   };

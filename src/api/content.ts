@@ -1001,6 +1001,7 @@ export function downloadContent(
               client, courseId, assignmentId, partId, directory, baseApiPath, relativePath, depth,
               downloaded, strict, budget, preListed, only
             ),
+            zipOnly: zipOnly !== undefined,
           });
           if (outcome === 'used') { continue; }
           if (zipOnly !== undefined) {

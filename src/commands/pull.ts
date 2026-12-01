@@ -187,6 +187,7 @@ const EMPTY_PULL_RESULT: PullResult = {
   settingsPulled: 0,
   contentPulled: 0,
   filesNotDownloaded: 0,
+  directoriesNotRead: 0,
   importsFailed: 0,
   hashesRefreshed: 0,
 };
@@ -464,6 +465,10 @@ async function pullCommandLocked(ctx: WorkspaceContext, options: PullOptions): P
         if (pullResult.filesNotDownloaded > 0) {
           logger.plain(`  Not downloaded:  ${pullResult.filesNotDownloaded}`);
           incomplete.push(`${pullResult.filesNotDownloaded} file(s) could not be downloaded`);
+        }
+        if (pullResult.directoriesNotRead > 0) {
+          logger.plain(`  Not read:        ${pullResult.directoriesNotRead}`);
+          incomplete.push(`${pullResult.directoriesNotRead} directory(ies) Vocareum reports absent were not read`);
         }
 
         return { inspection, pullResult };

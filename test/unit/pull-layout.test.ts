@@ -336,7 +336,11 @@ describe('pull layout: import', () => {
     expect(state(run.config)[KEY('part-2', 'scripts')]).toMatch(/^[0-9a-f]{64}$/);
     for (const d of p2.directories ?? []) { expect(sources(run.config)[KEY('part-2', d)]).toBeUndefined(); }
     expect(await w.exists('part-2/docs')).toBe(false);
-    expect(run.result.filesNotDownloaded).toBe(2);
+    // T7: unread directories are counted as directories, not as files.
+    expect(run.result.filesNotDownloaded).toBe(0);
+    expect(run.result.directoriesNotRead).toBe(2);
+    expect(run.events.some((e) => e.level === 'warn' &&
+      /INCOMPLETE: 2 directories Vocareum reports absent were not read$/.test(e.message ?? ''))).toBe(true);
     expect(latest(run.config)?.status).toBe('failed');
     expect(latest(run.config)?.failed?.map((f) => f.id)).toEqual(
       expect.arrayContaining([KEY('part-2', 'docs'), KEY('part-2', 'lib')]),
