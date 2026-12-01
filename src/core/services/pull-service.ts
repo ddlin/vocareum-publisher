@@ -807,6 +807,7 @@ async function importAssignment(
         part.id,
         downloadPlan.directories,
         downloadPlan.architecture,
+        undefined,
         { failures: partFailures, zip, excludePatterns: excludes.user }
       );
       missingFiles.push(...partFailures.map(f => ({
@@ -1268,6 +1269,7 @@ export async function detectContentDrift(
           configPart.part_id,
           downloadPlan.directories,
           downloadPlan.architecture,
+          undefined,
           { strict: true, managedLinks, zip: remoteZip, excludePatterns: userExcludes }
         );
 

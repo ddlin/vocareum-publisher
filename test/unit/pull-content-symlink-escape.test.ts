@@ -568,7 +568,7 @@ describe("detectContentDrift — Vocareum's lib/publicdata link (round-3 review)
     }
     // The walk skipped the unreadable link and said so through `managedLinks`.
     mockDownloadContent.mockImplementation(async (...args: unknown[]) => {
-      const options = args[6] as { managedLinks?: string[] } | undefined;
+      const options = args[7] as { managedLinks?: string[] } | undefined;
       options?.managedLinks?.push('lib/publicdata');
       return { 'lib/helper.py': Buffer.from('h') };
     });

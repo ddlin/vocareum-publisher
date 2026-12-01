@@ -170,13 +170,13 @@ describe('a page whose body is not a listing fails the listing; it never reads a
 
   it('strict mode: a non-listing body on a later page throws, so drift plans no deletions', async () => {
     const { client } = fakeClient({ dirs: { '/voc/startercode': names(150) }, oddBodyOnPage: { '/voc/startercode': { 1: { status: 'error' } } } });
-    await expect(downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', { strict: true })).rejects.toThrow();
+    await expect(downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', undefined, { strict: true })).rejects.toThrow();
   });
 
   it('pull records the directory as a failure (marked incomplete), not as a short listing', async () => {
     const { client } = fakeClient({ dirs: { '/voc/startercode': ['sub'], '/voc/startercode/sub': names(150, 's') }, oddBodyOnPage: { '/voc/startercode/sub': { 1: null } } });
     const failures: DownloadFailure[] = [];
-    await downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', { failures });
+    await downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', undefined, { failures });
     expect(failures.map((f) => f.path)).toEqual(['startercode/sub']);
   });
 });
@@ -187,7 +187,7 @@ describe('downloads past the 100th entry', () => {
     const sub = names(120, 's');
     const { client } = fakeClient({ dirs: { '/voc/startercode': root, '/voc/startercode/sub': sub } });
     const failures: DownloadFailure[] = [];
-    const files = await downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', { failures });
+    const files = await downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', undefined, { failures });
     expect(Object.keys(files)).toHaveLength(149 + 120);
     expect(files['startercode/f0148.txt']).toBeDefined();
     expect(files['startercode/sub/s0119.txt']).toBeDefined();
@@ -196,20 +196,20 @@ describe('downloads past the 100th entry', () => {
 
   it('strict mode (drift detection) sees the files after the 100th, so they are not read as remote deletions', async () => {
     const { client } = fakeClient({ dirs: { '/voc/startercode': names(130) } });
-    const files = await downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', { strict: true });
+    const files = await downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', undefined, { strict: true });
     expect(Object.keys(files)).toHaveLength(130);
     expect(files['startercode/f0129.txt']).toBeDefined();
   });
 
   it('strict mode: a directory that vanishes mid-listing throws, so drift plans no deletions', async () => {
     const { client } = fakeClient({ dirs: { '/voc/startercode': names(250) }, vanishOnPage: { '/voc/startercode': 2 } });
-    await expect(downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', { strict: true })).rejects.toThrow();
+    await expect(downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', undefined, { strict: true })).rejects.toThrow();
   });
 
   it('a subdirectory whose server ignores `page` is recorded as a failure (pull marked incomplete), not silently short', async () => {
     const { client } = fakeClient({ dirs: { '/voc/startercode': ['sub'], '/voc/startercode/sub': names(250, 's') }, ignorePage: ['/voc/startercode/sub'] });
     const failures: DownloadFailure[] = [];
-    await downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', { failures });
+    await downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', undefined, { failures });
     expect(failures.map((f) => f.path)).toEqual(['startercode/sub']);
   });
 });

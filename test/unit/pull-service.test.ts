@@ -1151,7 +1151,7 @@ describe('applyPull — import that could not download every file', () => {
     });
     mockDownloadContent.mockImplementationOnce(
       async (...args: unknown[]) => {
-        const opts = args[6] as { failures?: Array<{ path: string; reason: string }> } | undefined;
+        const opts = args[7] as { failures?: Array<{ path: string; reason: string }> } | undefined;
         opts?.failures?.push(...failures);
         return {};
       }

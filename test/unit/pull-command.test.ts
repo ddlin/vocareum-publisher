@@ -776,7 +776,7 @@ describe('pullCommand --batch — import that could not download every file', ()
       listPartsMock.mockResolvedValue([{ id: 'p-1', name: 'Part 1', seqnum: '0', deleted: '0' }]);
       getPartMock.mockResolvedValue({ parts: [{ id: 'p-1', name: 'Part 1' }] });
       vi.mocked(downloadContent).mockImplementation(async (...args: unknown[]) => {
-        const opts = args[6] as { failures?: Array<{ path: string; reason: string }> } | undefined;
+        const opts = args[7] as { failures?: Array<{ path: string; reason: string }> } | undefined;
         opts?.failures?.push({ path: 'startercode/py3.10-exercises', reason: 'r' });
         return { 'startercode/README.md': Buffer.from('readme') };
       });

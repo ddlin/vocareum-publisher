@@ -47,7 +47,7 @@ async function pull(
     : undefined;
   const files = await drive(downloadContent(
     inst.client, COURSE, ASSIGNMENT, PART, ['data'] as DirectoryType[], 'container',
-    { failures, excludePatterns, zip, ...rest }
+    undefined, { failures, excludePatterns, zip, ...rest }
   ));
   return { files, failures, events: inst.events.drain() };
 }
@@ -56,7 +56,7 @@ async function pullStrict(tree: FakeVocareumTree, excludePatterns?: string[]): P
   const inst = install(tree);
   const p = downloadContent(
     inst.client, COURSE, ASSIGNMENT, PART, ['data'] as DirectoryType[], 'container',
-    { strict: true, excludePatterns }
+    undefined, { strict: true, excludePatterns }
   );
   const settled = p.then(() => undefined, (e: unknown) => e);
   return drive(settled);

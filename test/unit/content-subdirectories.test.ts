@@ -101,7 +101,7 @@ async function pull(tree: FakeTree, strict = false) {
   const { client, events, calls } = fakeClient(tree);
   const failures: DownloadFailure[] = [];
   const files = await downloadContent(
-    client, 'c', 'a', 'p', ['startercode', 'data'], 'container', { strict, failures }
+    client, 'c', 'a', 'p', ['startercode', 'data'], 'container', undefined, { strict, failures }
   );
   const warnings = events.filter(e => e.level === 'warn').map(e => e.message);
   return { files, failures, warnings, calls };
@@ -176,7 +176,7 @@ describe('entries that cannot be retrieved are reported, never silently dropped'
     const { client, calls } = fakeClient(tree);
     // The specific classification, not just any error naming the path: master
     // also threw (the raw HTTP 400) without ever trying to list the entry.
-    await expect(downloadContent(client, 'c', 'a', 'p', ['startercode', 'data'], 'container', { strict: true }))
+    await expect(downloadContent(client, 'c', 'a', 'p', ['startercode', 'data'], 'container', undefined, { strict: true }))
       .rejects.toThrow('Could not download startercode/dangling-link: not downloadable as a file and not listable as a directory');
     expect(calls).toContain('list /voc/startercode/dangling-link');
   });
@@ -312,7 +312,7 @@ describe('download safety limits keep what arrived (non-strict); strict still th
   async function pullWith(tree: FakeTree, limits: { maxFiles?: number; maxFileBytes?: number; maxTotalBytes?: number }, strict = false) {
     const { client, events } = fakeClient(tree);
     const failures: DownloadFailure[] = [];
-    const files = await downloadContent(client, 'c', 'a', 'p', ['startercode', 'data'], 'container', { strict, failures, limits });
+    const files = await downloadContent(client, 'c', 'a', 'p', ['startercode', 'data'], 'container', undefined, { strict, failures, limits });
     return { files, failures, warnings: events.filter(e => e.level === 'warn').map(e => e.message) };
   }
 
@@ -393,7 +393,7 @@ describe("Vocareum's course-wide publicdata link (seen 2026-11-10, test course 2
   async function pullLib(tree: FakeTree, strict = false) {
     const { client, events } = fakeClient(tree);
     const failures: DownloadFailure[] = [];
-    const files = await downloadContent(client, 'c', 'a', 'p', ['lib'], 'elite', { strict, failures });
+    const files = await downloadContent(client, 'c', 'a', 'p', ['lib'], 'elite', undefined, { strict, failures });
     return { files, failures, warnings: events.filter(e => e.level === 'warn').map(e => e.message) };
   }
 

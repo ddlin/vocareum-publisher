@@ -7,12 +7,13 @@
  */
 import axios, { type AxiosInstance } from 'axios';
 import { VocareumClient, APIError, VocareumError, isOverloadError, sanitizeLogString } from './client';
-import { newZipPartState, normaliseListedName, tryZipDirectory } from './zip-directory';
+import { newZipPartState, normaliseListedName, tryZipDirectory, type ZipPartState } from './zip-directory';
 import { compileExcludedPathMatcher } from '../utils/files';
 import type { PullZipSettings } from '../utils/zip-switches';
 import type { DirectoryType } from '../types/config';
 import { DEFAULT_PART_DIRECTORIES } from '../types/config';
 import type { UploadResult, FileMap, FileInfo } from '../types/api';
+import type { LayoutSource } from '../core/provenance';
 
 interface PartUpdateResponse {
   status: 'success';
@@ -139,6 +140,14 @@ export interface DownloadBudget {
   /** True for a directory-relative path the user's exclude_patterns drop from
    *  the walk. Absent: nothing is excluded. */
   isExcluded?: (dirRelative: string) => boolean;
+  /** Receives each declared directory whose top-level listing the API
+   *  reported absent (page 0 "doesn't exist"). An empty listing is not absent. */
+  absentDirectories?: DirectoryType[];
+  /** Receives each declared directory for which a `?filename=` request
+   *  succeeded (zero bytes included): those bytes may be a stale S3 copy. */
+  walkFetched?: Set<DirectoryType>;
+  /** How the part's layout was established, for the `directory_unreachable` text. */
+  layoutSource?: LayoutSource;
 }
 
 function resolveDownloadLimits(limits?: Partial<DownloadContentLimits>): DownloadContentLimits {
@@ -898,6 +907,9 @@ export function downloadContent(
   partId: string,
   directories?: DirectoryType[],
   architecture?: 'elite' | 'container',
+  /** How the layout behind `architecture` was established; changes only the
+   *  `directory_unreachable` text and data. Absent: as `unproven`. */
+  layoutSource?: LayoutSource,
   options?: {
     /** Throw on any per-file download failure instead of skipping the file.
      *  Required by drift detection: a silently incomplete map makes files
@@ -922,6 +934,22 @@ export function downloadContent(
      *  are never a failure. Set, `zip` is ignored: the zip cannot leave
      *  excluded entries out. Absent or empty: the walk exactly as before. */
     excludePatterns?: string[];
+    /** The part's zip state, shared across calls (push verification: one per
+     *  part per run, so a quarantine or a seen ETag carries over). Absent: a
+     *  fresh state for this call. */
+    zipState?: ZipPartState;
+    /** Read through the zip only, never a whole-directory walk. A directory
+     *  the zip does not read gets its reason in `notUsed` and nothing else;
+     *  names a used zip hands to the walk are still fetched (see
+     *  `walkFetchedDirectories`). A directory step 1 found missing is listed
+     *  once more: absent goes to `absentDirectories`, present to `notUsed`. */
+    zipOnly?: { notUsed: Map<DirectoryType, string> };
+    /** Receives each declared directory the API reported absent (page 0
+     *  "doesn't exist"). An empty directory is not absent. */
+    absentDirectories?: DirectoryType[];
+    /** Receives each declared directory for which at least one `?filename=`
+     *  request succeeded, zero bytes included (a failed one brings no bytes). */
+    walkFetchedDirectories?: Set<DirectoryType>;
   }
 ): Promise<FileMap> {
   return (async (): Promise<FileMap> => {
@@ -935,6 +963,9 @@ export function downloadContent(
       bytes: 0,
       failures: options?.failures,
       managedLinks: options?.managedLinks,
+      absentDirectories: options?.absentDirectories,
+      walkFetched: options?.walkFetchedDirectories,
+      layoutSource,
       isExcluded: options?.excludePatterns !== undefined && options.excludePatterns.length > 0
         ? compileExcludedPathMatcher(options.excludePatterns)
         : undefined,
@@ -944,8 +975,11 @@ export function downloadContent(
     // The zip bundles excluded entries and cannot filter them, so any effective
     // exclusion keeps the walk (callers already pass no zip; this is a backstop).
     const zip = options?.zip?.enabled === true && budget.isExcluded === undefined ? options.zip : undefined;
-    // One state per part per call: quarantine and seen ETags never outlive it.
-    const zipState = zip !== undefined ? newZipPartState() : undefined;
+    // One state per part per call unless the caller shares one across calls
+    // (push verification); either way quarantine and seen ETags only make
+    // later zip attempts more conservative.
+    const zipState = zip !== undefined ? (options?.zipState ?? newZipPartState()) : undefined;
+    const zipOnly = options?.zipOnly;
     const zipHttp = zip !== undefined ? (zip.http ?? axios.create()) : undefined;
     const zipNow = zip?.now ?? ((): number => performance.now());
     for (let i = 0; i < dirs.length; i++) {
@@ -964,6 +998,16 @@ export function downloadContent(
             ),
           });
           if (outcome === 'used') { continue; }
+          if (zipOnly !== undefined) {
+            await recordZipOnlyMiss(
+              client, courseId, assignmentId, partId, directory, baseApiPath, outcome.walk, zipOnly.notUsed, budget
+            );
+            continue;
+          }
+        } else if (zipOnly !== undefined) {
+          // A zip-only read never walks, even when the zip is off for this call.
+          zipOnly.notUsed.set(directory, 'the zip download is off for this read');
+          continue;
         }
         await downloadDirectoryTree(
           client, courseId, assignmentId, partId, directory, baseApiPath, '', 0, downloaded, strict, budget
@@ -992,6 +1036,36 @@ export function downloadContent(
 
     return downloaded;
   })();
+}
+
+/**
+ * A zip-only read's directory that the zip did not read. Step 1's "doesn't
+ * exist" is listed once more (only a page-0 answer means absent); anything
+ * else is reported with its `zip_not_used` reason. Never walks.
+ */
+async function recordZipOnlyMiss(
+  client: VocareumClient,
+  courseId: string,
+  assignmentId: string,
+  partId: string,
+  directory: DirectoryType,
+  baseApiPath: string,
+  reason: string,
+  notUsed: Map<DirectoryType, string>,
+  budget: DownloadBudget,
+): Promise<void> {
+  if (reason !== 'missing') {
+    notUsed.set(directory, reason);
+    return;
+  }
+  const listing = await listDirectory(
+    client, courseId, assignmentId, partId, baseApiPath, true, directory, budget.layoutSource
+  );
+  if (listing.absent) {
+    budget.absentDirectories?.push(directory);
+    return;
+  }
+  notUsed.set(directory, 'the directory appeared while it was being read');
 }
 
 /**
@@ -1024,9 +1098,18 @@ async function downloadDirectoryTree(
   const apiDirPath = relativePath ? `${baseApiPath}/${relativePath}` : baseApiPath;
   // Only the part's own declared directory is worth warning about; deeper
   // levels are paths we discovered, so their absence is not a config problem.
-  const entries = preListed ?? await listFilesByApiPath(
-    client, courseId, assignmentId, partId, apiDirPath, relativePath === '', directory
-  );
+  let entries: FileInfo[];
+  if (preListed !== undefined) {
+    entries = preListed;
+  } else if (relativePath === '') {
+    const listing = await listDirectory(
+      client, courseId, assignmentId, partId, apiDirPath, true, directory, budget.layoutSource
+    );
+    if (listing.absent) { budget.absentDirectories?.push(directory); }
+    entries = listing.entries;
+  } else {
+    entries = await listFilesByApiPath(client, courseId, assignmentId, partId, apiDirPath);
+  }
 
   for (const entry of entries) {
     // First statement: a skipped name must never reach the budget charge below.
@@ -1075,6 +1158,9 @@ async function downloadDirectoryTree(
       const content = await fetchFileContent(
         client, courseId, assignmentId, partId, directory, entryRelPath, budget.limits
       );
+      // Bytes from `?filename=` (zero included, even when the probe below
+      // makes it a directory) can be a stale S3 copy; the caller must know.
+      budget.walkFetched?.add(directory);
 
       // Some Vocareum workspaces expose directory placeholders as zero-byte
       // downloadable objects while also allowing the same path to be listed.
@@ -1161,13 +1247,24 @@ async function downloadDirectoryTree(
  *
  * @internal Exported for testing
  */
-export function invalidTargetMessage(error: unknown, directory: DirectoryType): string | undefined {
+export function invalidTargetMessage(
+  error: unknown,
+  directory: DirectoryType,
+  layoutSource?: LayoutSource,
+): string | undefined {
   const message = error instanceof Error ? error.message : '';
   const m = /Invalid target \(([^)]+)\) for content update\.?\s*(Valid targets: \[[^\]]*\])?/i.exec(message);
   if (!m) { return undefined; }
-  return (
+  const refused =
     `Vocareum does not accept "${directory}/" as an upload target for this part` +
-    `${m[2] !== undefined ? ` (${m[2]})` : ''}. The course's workspace layout differs ` +
+    `${m[2] !== undefined ? ` (${m[2]})` : ''}.`;
+  // A config or part layout was not guessed from the labtype, so blaming the
+  // labtype would mislead; the fix is the same `directories` entry.
+  if (layoutSource === 'config' || layoutSource === 'part') {
+    return `${refused} Remove it from this part's \`directories\` in vocareum.yaml.`;
+  }
+  return (
+    `${refused} The course's workspace layout differs ` +
     `from the one vocgit inferred from the part's labtype. Remove "${directory}" (and any other ` +
     `directory not in that list, such as asnlib) from this part's \`directories\` in vocareum.yaml.`
   );
@@ -1182,10 +1279,14 @@ export function invalidTargetMessage(error: unknown, directory: DirectoryType): 
  * marker file added just before and left `publicdata` in place (2026-11-10).
  * (On Container course 215500 `lib` is not an upload target at all.) It is not
  * assignment content, so it is skipped rather than marking the pull incomplete
- * and blocking every push of `lib/`.
+ * and blocking every push of `lib/`. Elite `asnlib/publicdata` is the same
+ * kind of link (spec "Managed links"): only at the top of `asnlib`;
+ * `asnlib/publicdata2` and a nested `publicdata` are ordinary entries.
  */
 function isVocareumManagedLink(directory: DirectoryType, relativePath: string, name: string): boolean {
-  return relativePath === '' && (directory === 'lib' || directory === 'course') && name === 'publicdata';
+  return relativePath === '' &&
+    (directory === 'lib' || directory === 'course' || directory === 'asnlib') &&
+    name === 'publicdata';
 }
 
 /**
@@ -1329,11 +1430,12 @@ export async function listFiles(
   assignmentId: string,
   partId: string,
   directory: DirectoryType,
-  architecture?: 'elite' | 'container'
+  architecture?: 'elite' | 'container',
+  layoutSource?: LayoutSource,
 ): Promise<FileInfo[]> {
-  return listFilesByApiPath(
-    client, courseId, assignmentId, partId, toApiDirPath(directory, architecture), true, directory
-  );
+  return (await listDirectory(
+    client, courseId, assignmentId, partId, toApiDirPath(directory, architecture), true, directory, layoutSource
+  )).entries;
 }
 
 async function listFilesByApiPath(
@@ -1342,10 +1444,8 @@ async function listFilesByApiPath(
   assignmentId: string,
   partId: string,
   apiDirPath: string,
-  warnIfAbsent = false,
-  directory?: DirectoryType,
 ): Promise<FileInfo[]> {
-  return (await listDirectory(client, courseId, assignmentId, partId, apiDirPath, warnIfAbsent, directory)).entries;
+  return (await listDirectory(client, courseId, assignmentId, partId, apiDirPath, false)).entries;
 }
 
 /**
@@ -1390,6 +1490,8 @@ async function listDirectory(
   warnIfAbsent: boolean,
   /** The declared directory, for the `directory_unreachable` diagnostic. */
   directory?: DirectoryType,
+  /** How the layout behind `apiDirPath` was established (diagnostic text and data). */
+  layoutSource?: LayoutSource,
 ): Promise<{ entries: FileInfo[]; absent: boolean }> {
   const url = `/courses/${courseId}/assignments/${assignmentId}/parts/${partId}/files`;
 
@@ -1459,10 +1561,10 @@ async function listDirectory(
             code: 'directory_unreachable',
             message:
               `Directory "${apiDirPath}" does not exist on part ${partId} — treated as empty. ` +
-              `If you expected content here, the directory may live at a different path for ` +
-              `this lab type (Elite workspaces keep everything under /resource; Container ` +
-              `workspaces keep scripts, startercode, docs, data and private under /voc).`,
-            data: { part_id: partId, api_path: apiDirPath, directory },
+              directoryUnreachableHint(layoutSource),
+            data: layoutSource === undefined
+              ? { part_id: partId, api_path: apiDirPath, directory }
+              : { part_id: partId, api_path: apiDirPath, directory, layout_source: layoutSource },
           });
         }
         return { entries: [], absent: true };
@@ -1480,6 +1582,25 @@ async function listDirectory(
 }
 
 /**
+ * The second sentence of `directory_unreachable`. Only a layout vocgit guessed
+ * from the labtype (`unproven`, or unknown) may be the wrong one; a `config`
+ * or `part` layout is not a guess, so the hint points at the config instead.
+ */
+function directoryUnreachableHint(layoutSource: LayoutSource | undefined): string {
+  if (layoutSource === 'config') {
+    return `The path follows vocareum.architecture in vocareum.yaml; if you expected content here, ` +
+      `check that setting and this part's \`directories\`.`;
+  }
+  if (layoutSource === 'part') {
+    return `The path follows the layout read from this part's own workspace, which has no such directory; ` +
+      `if you expected content here, check this part's \`directories\` in vocareum.yaml.`;
+  }
+  return `If you expected content here, the directory may live at a different path for ` +
+    `this lab type (Elite workspaces keep everything under /resource; Container ` +
+    `workspaces keep scripts, startercode, docs, data and private under /voc).`;
+}
+
+/**
  * Tell whether a remote entry is a directory. Listing a file path answers 400
  * "doesn't exist", the same as a missing directory, so `absent` means "not a
  * directory" (a file or nothing). Any other failure propagates.
@@ -1494,9 +1615,12 @@ export async function probeRemoteDirectory(
   directory: DirectoryType,
   relativePath: string,
   architecture?: 'elite' | 'container',
+  layoutSource?: LayoutSource,
 ): Promise<'directory' | 'absent'> {
   const apiDirPath = `${toApiDirPath(directory, architecture)}/${relativePath.replace(/\\/g, '/')}`;
-  const { absent } = await listDirectory(client, courseId, assignmentId, partId, apiDirPath, false, directory);
+  const { absent } = await listDirectory(
+    client, courseId, assignmentId, partId, apiDirPath, false, directory, layoutSource
+  );
   return absent ? 'absent' : 'directory';
 }
 

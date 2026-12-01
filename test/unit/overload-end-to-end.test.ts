@@ -200,7 +200,7 @@ describe('a transient failure keeps its "retry later" category', () => {
       if (dir === '/voc/startercode/sub') { return THROTTLE_BODY; }
       return { status: 'error', files: [{ download_url: 'specified file does not exist' }] };
     });
-    const err = await downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', { strict: true }).catch((e: unknown) => e);
+    const err = await downloadContent(client, 'c', 'a', 'p', ['startercode'], 'container', undefined, { strict: true }).catch((e: unknown) => e);
     expect(isOverloadError(err)).toBe(true);
     expect(classifyFailure(err)).toBe('transient');
   }, 20_000);
