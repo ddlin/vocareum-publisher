@@ -256,9 +256,11 @@ off.
 Dates are checked as written, so an unquoted `2026-12-01` works and `2026-02-30` is an
 error rather than a different date.
 
-Part `cleanup_time` is a known setting too: a whole number, 0 or more. Vocareum stores it
-on container labs only. On a Vocareum Standard (Elite) part it reads back 0, so push warns
-and does not send it there.
+Part `cleanup_time` is a known setting too: a whole number, 0 or more. Whether Vocareum
+stores it depends on the part's labtype, not the course: Vocareum Elite and VM Lab parts store
+it (measured); Vocareum Standard and Jupyter Elite parts ignore it and read back 0 (measured),
+and so does Basic (the same environment as Standard; not measured). On a labtype that ignores
+it, push warns and does not send it. Other labtypes are sent; they have not been measured.
 
 Configs pulled by an older vocgit keep these fields under `_unknown_settings`. vocgit moves
 each one to its proper place when it loads the config, so they push as normal settings. A

@@ -220,7 +220,7 @@ describe('drift: push side (reconciler) and pull side (settings diff)', () => {
     expect(comparePartSettings({ cleanup_time: 30 } as never, mapPartSettings(apiContainerPart({ cleanup_time: '0' }))).map(d => d.key)).toContain('cleanup_time');
   });
 
-  it('cleanup_time on a Standard (Elite) part that reads back 0 is not drift; on a container lab it always is', () => {
+  it('cleanup_time on a labtype that ignores it and reads back 0 is not drift; elsewhere it always is', () => {
     const part = { part_id: '6036046', path: 'p1', name: 'Part 1', settings: { cleanup_time: 30 } } as unknown as Part;
     const standard = apiContainerPart({ labtype: 'Vocareum Standard', cleanup_time: '0' });
     expect(cleanupTimeIgnoredByServer(part, standard)).toBe(true);
@@ -228,8 +228,34 @@ describe('drift: push side (reconciler) and pull side (settings diff)', () => {
     // Round-2 review: a container lab changed in the UI (or never sent) must still be corrected.
     expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: 'Vocareum Notebook', cleanup_time: '120' }))).toBe(false);
     expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: 'Visual Studio Code', cleanup_time: '0' }))).toBe(false);
-    // A Standard part reading back a non-zero value is real drift.
-    expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: 'Vocareum Standard', cleanup_time: '10' }))).toBe(false);
+    // S4: a Standard part reading back a non-zero value is real drift.
+    expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: 'Vocareum Standard', cleanup_time: '45' }))).toBe(false);
+  });
+
+  it('S1/S3: Vocareum Elite and VM Lab store cleanup_time, so a 0 readback is sent', () => {
+    const part = { part_id: '6036046', path: 'p1', name: 'Part 1', settings: { cleanup_time: 30 } } as unknown as Part;
+    expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: 'Vocareum Elite', cleanup_time: '0' }))).toBe(false);
+    expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: 'VM Lab', cleanup_time: '0' }))).toBe(false);
+    expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: 'Vocareum Elite', cleanup_time: 0 as never }))).toBe(false);
+  });
+
+  it('S2: Vocareum Standard, Basic and Jupyter Elite ignore cleanup_time when it reads back 0', () => {
+    const part = { part_id: '6036046', path: 'p1', name: 'Part 1', settings: { cleanup_time: 30 } } as unknown as Part;
+    for (const labtype of ['Vocareum Standard', 'Basic', 'Jupyter Elite']) {
+      expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype, cleanup_time: '0' }))).toBe(true);
+    }
+  });
+
+  it('S6: labtype is matched trimmed and case-insensitively; an unknown labtype is sent', () => {
+    const part = { part_id: '6036046', path: 'p1', name: 'Part 1', settings: { cleanup_time: 30 } } as unknown as Part;
+    expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: '  VOCAREUM STANDARD ', cleanup_time: '0' }))).toBe(true);
+    expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: 'Databricks', cleanup_time: '0' }))).toBe(false);
+    expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: undefined as never, cleanup_time: '0' }))).toBe(false);
+  });
+
+  it('S7: no local cleanup_time means nothing to omit', () => {
+    const part = { part_id: '6036046', path: 'p1', name: 'Part 1', settings: {} } as unknown as Part;
+    expect(cleanupTimeIgnoredByServer(part, apiContainerPart({ labtype: 'Vocareum Standard', cleanup_time: '0' }))).toBe(false);
   });
 
   it('a dependent option with no toggle in the config is drift-checked against the STORED toggle', () => {

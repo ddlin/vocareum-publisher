@@ -6,7 +6,7 @@
 
 import * as path from 'path';
 import type { Config, PublishHistory, Part, Assignment, DirectoryType } from '../types/config';
-import { detectArchitecture, normalizeSubmissionFilters } from '../types/config';
+import { normalizeSubmissionFilters } from '../types/config';
 import { detectChangedDirectories, directoriesForPart, publishExcludePatterns, INCOMPLETE_PULL_MARKER } from './local-scan';
 import type { VocareumAssignmentResponse, VocareumPartResponse, RubricSyncPlan, RemoteRubric } from '../types/api';
 import type {
@@ -109,13 +109,28 @@ function cleanupTimeDiffers(configPart: Part, remotePart: VocareumPartResponse |
 }
 
 /**
- * Vocareum stores cleanup_time only on container labs. On an Elite-architecture
- * part (Vocareum Standard and friends) a PUT is accepted and the field reads
- * back 0, so a non-zero local value would be re-sent on every push. Probed
- * 2026-11-10 (Standard part 5441304: sent 30, read 0).
+ * Labtypes on which Vocareum accepts a part PUT of cleanup_time but stores
+ * nothing: the field reads back 0, so a non-zero local value would be re-sent
+ * on every push. Matched trimmed and lower-cased. Storing it depends on the
+ * labtype, not on the course architecture.
+ */
+export const CLEANUP_TIME_IGNORED_LABTYPES: ReadonlySet<string> = new Set([
+  // Sent 30, read 0: part 5441304 (Container course 215500, 2026-11-10) and
+  // part 6057800 (Elite course 240788, 2026-11-16).
+  'vocareum standard',
+  // Not probed. David, 2026-11-17: same environment as Vocareum Standard.
+  'basic',
+  // Sent 30, read 0: part 6057804 (Elite course 240788, 2026-11-17).
+  'jupyter elite',
+]);
+
+/**
+ * True when push should not send a configured cleanup_time because the part's
+ * labtype ignores it and the value reads back 0. Vocareum Elite and VM Lab
+ * store it (240788, 2026-11-16/17); any other labtype is sent.
  *
  * Decided from the part's own labtype and the readback, never from history: a
- * container lab whose value was changed in the UI must still be corrected.
+ * part whose value was changed in the UI must still be corrected.
  *
  * @internal Exported for testing
  */
@@ -123,7 +138,8 @@ export function cleanupTimeIgnoredByServer(part: Part, remotePart: VocareumPartR
   if (!cleanupTimeDiffers(part, remotePart)) { return false; }
   const readback = remotePart?.cleanup_time;
   const readsZero = readback === 0 || (typeof readback === 'string' && readback.trim() === '0');
-  return detectArchitecture(remotePart?.labtype) === 'elite' && readsZero;
+  const labtype = typeof remotePart?.labtype === 'string' ? remotePart.labtype.trim().toLowerCase() : '';
+  return readsZero && CLEANUP_TIME_IGNORED_LABTYPES.has(labtype);
 }
 
 /** Root listing cap: more names than this is not evidence (spec "Check"). */
@@ -425,7 +441,7 @@ export async function reconcile(
             if (cleanupIgnored) {
               events.emit({
                 level: 'warn',
-                message: `Part "${configPart.name ?? configPart.path}" of "${configAssignment.name}": cleanup_time ${String(configPart.settings?.cleanup_time)} is not sent. Vocareum stores it only on container labs, and this part is ${String(fullPart.labtype)}.`,
+                message: `Part "${configPart.name ?? configPart.path}" of "${configAssignment.name}": cleanup_time ${String(configPart.settings?.cleanup_time)} is not sent. Vocareum ignores cleanup_time on ${String(fullPart.labtype).trim()} parts; this part reads it back as 0.`,
               });
             }
             metadataChanged =

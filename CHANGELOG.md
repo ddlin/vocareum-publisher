@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Push can set `cleanup_time` on Vocareum Elite and VM Lab parts.** Whether
+  Vocareum stores the field depends on the part's labtype, not the course
+  architecture. Push used to treat every "Elite" labtype as ignoring it, so a
+  Vocareum Elite part reading 0 could never be set, with a warning that it is
+  stored "only on container labs". Push now omits `cleanup_time` only on
+  Vocareum Standard and Jupyter Elite (measured) and Basic (same environment as
+  Standard; not measured), when the part reads it back as 0, and the warning
+  names the labtype. Other labtypes are sent. (#10)
+
 ## [1.6.0] — 2026-11-16
 
 ### Added
