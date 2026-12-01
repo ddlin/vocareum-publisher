@@ -27,7 +27,7 @@ import { screenExcludedDeletes } from '../excluded-deletes';
 import { reconcile, displayPlan, type LayoutVerifyArgs } from '../reconciler';
 import { createPartLayoutResolver, emitLayoutUnproven } from '../part-layout';
 import { verifyDirectory, type VerifyOutcome } from '../layout-verification';
-import { resolvePullZipSettings } from '../../utils/zip-switches';
+import { resolveZipTimeoutMs } from '../../utils/zip-switches';
 import { warnEvent } from '../diagnostics';
 import {
   assertConfinedToWorkspace,
@@ -343,9 +343,9 @@ export async function planPush(
   );
   const pushExcludePatterns = publishExcludePatterns(workingConfig);
   // Read here, before reconcile: a typo is a usage error for the whole run,
-  // not a part failure. Only the timeout applies; verification is zip-only
-  // whatever VOCAREUM_PULL_ZIP says.
-  const zipTimeoutMs = resolvePullZipSettings().timeoutMs;
+  // not a part failure. Only the timeout: verification is zip-only whatever
+  // VOCAREUM_PULL_ZIP says, so that variable is not read (or validated) here.
+  const zipTimeoutMs = resolveZipTimeoutMs();
   const verify = (args: LayoutVerifyArgs): Promise<VerifyOutcome> => verifyDirectory({
     ...args, client: ctx.client, courseId, events, timeoutMs: zipTimeoutMs, pushExcludePatterns,
   });

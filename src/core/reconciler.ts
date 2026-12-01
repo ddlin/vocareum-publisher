@@ -20,7 +20,7 @@ import type {
   CourseAction,
   BlockedDirectory,
 } from '../types/state';
-import { VocareumClient } from '../api/client';
+import { VocareumClient, sanitizeLogString } from '../api/client';
 import { listDirectoryBounded } from '../api/content';
 import { ROOT_LISTING_FAILED } from './course-architecture';
 import { createPartLayoutResolver, type PartLayout, type PartLayoutResolver } from './part-layout';
@@ -306,9 +306,19 @@ async function gateUntrustedDirectories(args: {
     } else if (!isContentHash(value)) {
       refuse(dir, 'mismatch', 'nothing to compare');
     } else {
-      const outcome = await args.check.verify({
-        assignmentId: args.assignmentId, partId: args.partId, dir, layout: args.layout, storedHash: value, zipState,
-      });
+      // Failures stay per directory: a throw refuses this one and planning
+      // goes on (spec "Failures stay per directory").
+      let outcome: VerifyOutcome;
+      try {
+        outcome = await args.check.verify({
+          assignmentId: args.assignmentId, partId: args.partId, dir, layout: args.layout, storedHash: value, zipState,
+        });
+      } catch (error) {
+        outcome = {
+          verified: false, check: 'zip',
+          reason: sanitizeLogString(error instanceof Error ? error.message : String(error)),
+        };
+      }
       if (!outcome.verified) { refuse(dir, outcome.check, outcome.reason); }
     }
   }
@@ -512,10 +522,13 @@ export async function reconcile(
 
           let metadataChanged = false;
           let cleanupIgnored = false;
-          let remoteLabtype = remoteParts.find((p) => p.id === mapping.apiPartId)?.labtype;
+          // The layout guess is for the part the upload targets (the stored
+          // ID), which may differ from the mapped part (S13).
+          const uploadPartId = configPart.part_id ?? mapping.apiPartId;
+          let remoteLabtype = remoteParts.find((p) => p.id === uploadPartId)?.labtype;
           if (shouldSyncPartSettings(config, configAssignment, configPart)) {
             const fullPart = await getPart(client, config.vocareum.course_id, remoteAssignment.id, mapping.apiPartId);
-            remoteLabtype = fullPart.labtype ?? remoteLabtype;
+            if (mapping.apiPartId === uploadPartId) { remoteLabtype = fullPart.labtype ?? remoteLabtype; }
             cleanupIgnored = cleanupTimeIgnoredByServer(configPart, fullPart);
             if (cleanupIgnored) {
               events.emit({
@@ -592,7 +605,6 @@ export async function reconcile(
 
           // L comes from the part the upload targets: the stored ID, filled
           // above when it was blank.
-          const uploadPartId = configPart.part_id ?? mapping.apiPartId;
           let layout: PartLayout | undefined;
           let refused = new Map<DirectoryType, BlockedDirectory>();
           if (layoutCheck !== undefined) {

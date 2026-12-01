@@ -31,6 +31,19 @@ export function resolvePullZipSettings(env: NodeJS.ProcessEnv = process.env): Pu
   return { enabled: resolveEnabled(env.VOCAREUM_PULL_ZIP), timeoutMs: resolveTimeout(env.VOCAREUM_ZIP_TIMEOUT_MS) };
 }
 
+/**
+ * Reads and validates VOCAREUM_ZIP_TIMEOUT_MS alone. Push verification uses
+ * it: verification is zip-only whatever VOCAREUM_PULL_ZIP says, so that
+ * variable is neither read nor validated here.
+ *
+ * @param env - Environment to read (defaults to process.env)
+ * @returns The timeout in milliseconds
+ * @throws ConfigError with code INVALID_ENV for an unrecognised value
+ */
+export function resolveZipTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  return resolveTimeout(env.VOCAREUM_ZIP_TIMEOUT_MS);
+}
+
 function resolveEnabled(raw: string | undefined): boolean {
   const value = (raw ?? '').trim().toLowerCase();
   if (value === '') {return true;}

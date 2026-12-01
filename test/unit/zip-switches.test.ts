@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolvePullZipSettings } from '../../src/utils/zip-switches';
+import { resolvePullZipSettings, resolveZipTimeoutMs } from '../../src/utils/zip-switches';
 import { ConfigError } from '../../src/core/config';
 
 const DEFAULT_TIMEOUT = 600_000;
@@ -58,5 +58,16 @@ describe('resolvePullZipSettings: VOCAREUM_ZIP_TIMEOUT_MS', () => {
   );
   it('is validated even when zip is off', () => {
     expect(() => settings({ VOCAREUM_PULL_ZIP: 'off', VOCAREUM_ZIP_TIMEOUT_MS: '5' })).toThrow(ConfigError);
+  });
+});
+
+describe('resolveZipTimeoutMs: the timeout alone (push verification)', () => {
+  it('ignores VOCAREUM_PULL_ZIP, even an invalid value', () => {
+    expect(resolveZipTimeoutMs({ VOCAREUM_PULL_ZIP: 'garbage' } as NodeJS.ProcessEnv)).toBe(DEFAULT_TIMEOUT);
+    expect(resolveZipTimeoutMs({ VOCAREUM_PULL_ZIP: 'off', VOCAREUM_ZIP_TIMEOUT_MS: '5000' } as NodeJS.ProcessEnv)).toBe(5000);
+  });
+
+  it('still validates VOCAREUM_ZIP_TIMEOUT_MS', () => {
+    expect(() => resolveZipTimeoutMs({ VOCAREUM_ZIP_TIMEOUT_MS: 'soon' } as NodeJS.ProcessEnv)).toThrow(ConfigError);
   });
 });

@@ -236,6 +236,23 @@ describe('layout resolution in push planning', () => {
     expect(first.blockedDirectories).toEqual([{ dir: 'asnlib', reason: 'container-asnlib' }]);
     expect(second).toMatchObject({ type: 'skip' });
     expect(listedParts().sort()).toEqual(['p1', 'p2']);
+
+    // Listings fail: the guess uses the upload part's labtype (p2, Elite),
+    // not the mapped part's (p1, VM Lab, guessed Container).
+    resolver = createPartLayoutResolver(lister as unknown as (a: string, p: string) => Promise<RootListing>);
+    roots.p1 = new Error('down');
+    roots.p2 = new Error('down');
+    labtypes.p1 = 'VM Lab';
+    labtypes.p2 = 'Vocareum Elite';
+    remoteParts([['p1', '0'], ['p2', '1']]);
+    const spy = vi.spyOn(resolver, 'resolve');
+    const [g1, g2] = await run(makeConfig([
+      { path: 'part1', partId: 'p2', dirs: ['scripts'], name: 'Old name' },
+      { path: 'part2', partId: 'p1', dirs: ['scripts'], name: 'Old name' },
+    ], history({}), { syncSettings: true }));
+    expect(spy.mock.calls.map((c) => [c[0].partId, c[0].labtype])).toEqual([['p2', 'Vocareum Elite'], ['p1', 'VM Lab']]);
+    expect(g1).toMatchObject({ layoutSource: 'unproven', apiArchitecture: 'elite' });
+    expect(g2).toMatchObject({ layoutSource: 'unproven', apiArchitecture: 'container' });
   });
 
   it('S52: blank labtype, root Elite → apiArchitecture elite', async () => {
@@ -404,6 +421,31 @@ describe('verification gate', () => {
     expect(action.dirHashes).toEqual({ startercode: await localHash('part1', 'startercode') });
   });
 
+  it('S49 (planning): verify throws for scripts → scripts refused (zip), startercode verified and planned, settings change still planned', async () => {
+    await writeFiles('lab1/part1', { 'scripts/run.sh': 'echo 1', 'startercode/a.py': '1' });
+    roots.p1 = ELITE;
+    remoteParts([['p1', '0']]);
+    verify.mockImplementation(async (args: { dir: DirectoryType }) => {
+      if (args.dir === 'scripts') { throw new Error('socket hang up https://bucket.s3.amazonaws.com/x?X-Amz-Signature=abc123'); }
+      return { verified: true };
+    });
+    const config = makeConfig([{ path: 'part1', partId: 'p1', dirs: ['scripts', 'startercode'], name: 'New name' }], history({
+      [key('part1', 'scripts')]: OTHER_HASH, [key('part1', 'startercode')]: OTHER_HASH,
+    }), { syncSettings: true });
+    const plan = await reconcile(config, client, config.publish_history?.[0], {
+      workspaceRoot: root, asnlibGuard: { courseAssignments: config.assignments },
+      layoutCheck: { resolver, verify: verify as never },
+    });
+    expect(plan.assignments[0].type).toBe('update');
+    const [action] = plan.assignments[0].parts;
+    expect(action.blockedDirectories).toHaveLength(1);
+    expect(action.blockedDirectories?.[0]).toMatchObject({ dir: 'scripts', reason: 'layout-unverified', check: 'zip' });
+    expect(action.blockedDirectories?.[0].detail).toContain('socket hang up');
+    expect(action.blockedDirectories?.[0].detail).not.toContain('abc123');
+    expect(action.changedDirectories).toEqual(['startercode']);
+    expect(action.metadataChanged).toBe(true);
+  });
+
   it('Review Focus 2: content_source push on an incomplete-pull key → still blocked incomplete-pull', async () => {
     await writeFiles('lab1/part1', { 'scripts/run.sh': 'echo 1' });
     roots.p1 = ELITE;
@@ -481,6 +523,18 @@ describe('planPush layout wiring', () => {
       expect(args.pushExcludePatterns).toContain('*.log');
       // The plan lists the block before any prompt.
       expect(events.some((e) => e.level === 'warn' && /^Blocked \(layout-unverified\): Not pushing .*does not match/.test(e.message ?? ''))).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('VOCAREUM_PULL_ZIP=garbage does not fail push planning (verification ignores it)', async () => {
+    remoteParts([['p1', '0']]);
+    roots.p1 = ELITE;
+    const config = makeConfig([{ path: 'part1', partId: 'p1', dirs: ['scripts'] }], undefined);
+    vi.stubEnv('VOCAREUM_PULL_ZIP', 'garbage');
+    try {
+      await expect(plan(config, {}, resolver)).resolves.toBeDefined();
     } finally {
       vi.unstubAllEnvs();
     }
