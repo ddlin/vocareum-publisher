@@ -7,6 +7,8 @@
 import type { Config } from '../types/config';
 import type { PublishResult, PublishOperationOptions } from '../types/state';
 import { VocareumClient } from '../api/client';
+import { createPartLayoutResolver } from './part-layout';
+import { listDirectoryBounded } from '../api/content';
 import { withSession } from './session';
 import { planPush, executePush } from './services/push-service';
 import { LoggerEventSink } from '../utils/logger-event-sink';
@@ -59,6 +61,10 @@ export async function publish(
     events: new LoggerEventSink(),
     prompter: new NonInteractivePrompter(),
     client,
+    // One per run: planning and execution share each part's root listing.
+    partLayouts: createPartLayoutResolver((assignmentId, partId) => listDirectoryBounded(
+      client, config.vocareum.course_id, assignmentId, partId, '/', { remaining: 1000 },
+    )),
   };
 
   const req = {

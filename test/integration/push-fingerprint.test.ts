@@ -66,6 +66,7 @@ import type { PushContext } from '../../src/core/services/context';
 import type { Config } from '../../src/types/config';
 import { CollectingEventSink } from '../../src/core/services/event-sink';
 import { NonInteractivePrompter } from '../../src/core/services/context';
+import { createPartLayoutResolver } from '../../src/core/part-layout';
 
 // ── constants ─────────────────────────────────────────────────────────────────
 const ASSIGNMENT_ID = 'asn-fp-1';
@@ -73,7 +74,9 @@ const PART_ID = 'part-fp-1';
 const COURSE_ID = 'course-fp-1';
 
 // Hash values for the "stale" (last recorded) and "current" states
-const STALE_HASH = 'aaa111aaa111';
+// Hash-shaped and recorded by a push (source below): trusted, so planning does
+// not verify it against Vocareum.
+const STALE_HASH = 'a'.repeat(64);
 const CONTENT_HASH_V1 = 'bbb222bbb222';
 const CONTENT_HASH_V2 = 'ccc333ccc333'; // a different content change
 
@@ -124,6 +127,7 @@ function makeConfig(overrides?: Partial<Config['assignments'][0]>): Config {
         published_by: 'prev-user',
         status: 'success' as const,
         content_state: { 'assignment1/part1/startercode': STALE_HASH },
+        content_source: { 'assignment1/part1/startercode': 'push' as const },
       },
     ],
   };
@@ -138,6 +142,8 @@ function makeCtx(config: Config): PushContext {
     events: new CollectingEventSink(),
     prompter: new NonInteractivePrompter(),
     client: recorder,
+    // Layout from a fixed Container root, off the recorder's response queue.
+    partLayouts: createPartLayoutResolver(async () => ({ rawPages: [['resource/', 'voc/', 'work/']], complete: true })),
   };
 }
 

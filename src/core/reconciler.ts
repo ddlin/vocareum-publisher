@@ -7,7 +7,9 @@
 import * as path from 'path';
 import type { Config, PublishHistory, Part, Assignment, DirectoryType } from '../types/config';
 import { normalizeSubmissionFilters } from '../types/config';
-import { detectChangedDirectories, directoriesForPart, publishExcludePatterns, INCOMPLETE_PULL_MARKER } from './local-scan';
+import {
+  assertConfinedToWorkspace, detectChangedDirectories, directoriesForPart, publishExcludePatterns, INCOMPLETE_PULL_MARKER,
+} from './local-scan';
 import type { VocareumAssignmentResponse, VocareumPartResponse, RubricSyncPlan, RemoteRubric } from '../types/api';
 import type {
   ReconciliationPlan,
@@ -20,7 +22,12 @@ import type {
 } from '../types/state';
 import { VocareumClient } from '../api/client';
 import { listDirectoryBounded } from '../api/content';
-import { resolveCourseRootEvidence, ROOT_LISTING_FAILED, type RootEvidence } from './course-architecture';
+import { ROOT_LISTING_FAILED } from './course-architecture';
+import { createPartLayoutResolver, type PartLayout, type PartLayoutResolver } from './part-layout';
+import { isContentHash, isTrusted, sourceOf } from './provenance';
+import type { VerifyDirectoryArgs, VerifyOutcome } from './layout-verification';
+import { newZipPartState } from '../api/zip-directory';
+import { calculateDirectoryHash } from '../utils/files';
 import { getCourse } from '../api/courses';
 import { listAssignments, getAssignment } from '../api/assignments';
 import { listParts, getPart } from '../api/parts';
@@ -147,10 +154,20 @@ const ROOT_LISTING_CAP = 1000;
 
 /** What the asnlib push guard needs for one reconcile run. */
 interface AsnlibGuardState {
-  client: VocareumClient;
-  courseId: string;
-  /** One root lookup per course per run, failures included. */
-  cache: Map<string, RootEvidence>;
+  /** Per-part root evidence, memoized for the run and shared with layout resolution. */
+  resolver: PartLayoutResolver;
+}
+
+/** What push planning's verification gate passes to `verify`; the caller binds the rest. */
+export type LayoutVerifyArgs = Omit<
+  VerifyDirectoryArgs, 'client' | 'courseId' | 'events' | 'timeoutMs' | 'pushExcludePatterns'
+>;
+
+/** Push planning's per-part layout resolution and verification of untrusted directories. */
+export interface LayoutCheck {
+  resolver: PartLayoutResolver;
+  /** `verifyDirectory` bound to the client, course, events, zip timeout and push exclude patterns. */
+  verify: (args: LayoutVerifyArgs) => Promise<VerifyOutcome>;
 }
 
 /** A part of the destination course whose root can be listed. */
@@ -195,31 +212,21 @@ async function asnlibRefusal(
   evidence: EvidencePart | undefined,
   dirKey: string,
 ): Promise<string | undefined> {
-  // Only an uncached miss means "nothing to check": a cached answer from an
-  // earlier part of this run is real evidence about the same course.
-  const noPart = evidence === undefined && !guard.cache.has(guard.courseId);
-  const result = await resolveCourseRootEvidence(
-    (partId) => listDirectoryBounded(
-      guard.client, guard.courseId, evidence?.assignmentId ?? '', partId, '/', { remaining: ROOT_LISTING_CAP },
-    ),
-    evidence?.partId,
-    guard.cache,
-    guard.courseId,
-    evidence?.label,
-  );
-  if (result.kind === 'elite') { return undefined; }
   const head = `Not pushing \`${dirKey}\``;
+  if (evidence === undefined) {
+    return `${head}: no part of this course existed to check; the next push checks the new part ` +
+      'and uploads `asnlib` only if this course is Elite.';
+  }
+  // Each part's own root is the evidence, listed at most once per run.
+  const result = await guard.resolver.rootEvidence(evidence.assignmentId, evidence.partId, evidence.label);
+  if (result.kind === 'elite') { return undefined; }
   if (result.kind === 'container') {
     return `${head}: this is a Container course, where \`asnlib\` holds aliases of \`docs\` and \`data\`. ` +
       'Uploading it could replace those aliases on Vocareum. vocgit refuses it until this is verified.';
   }
-  if (noPart) {
-    return `${head}: no part of this course existed to check; the next push checks the new part ` +
-      'and uploads `asnlib` only if this course is Elite.';
-  }
   const risk = 'On a Container course `asnlib` holds aliases of `docs` and `data`, and uploading it could replace them on Vocareum, ';
   // A failed listing may be passing (network, overload): the evidence is
-  // cached for this run only, so the next push lists the root again.
+  // memoized for this run only, so the next push lists the root again.
   if (result.detail.startsWith(ROOT_LISTING_FAILED)) {
     return `${head}: ${result.detail}, so vocgit cannot confirm this course is Elite. ${risk}` +
       'so it is refused this time. The next push checks the course root again.';
@@ -248,6 +255,64 @@ async function guardAsnlib(
   if (refusal === undefined) { return { changedDirs }; }
   blocked.push({ dir: 'asnlib', reason: 'container-asnlib' });
   return { changedDirs: changedDirs.filter((dir) => dir !== 'asnlib'), refusal };
+}
+
+/**
+ * The verification gate (spec "Push"): before change detection, refuses each
+ * directory whose stored hash is untrusted and that would upload, unless
+ * Vocareum's copy verifies against it. Uploads send `reset: 1`, so uploading
+ * over a hash that does not describe the remote deletes what it never saw.
+ *
+ * Directories that would not upload are neither read nor blocked: a block
+ * fails the run, and a no-op push must stay a success. Verifications of one
+ * part run one at a time over one zip state, so a quarantine governs the rest.
+ *
+ * @returns the refused directories, each a `layout-unverified` block
+ */
+async function gateUntrustedDirectories(args: {
+  check: LayoutCheck;
+  layout: PartLayout;
+  dirs: DirectoryType[];
+  assignmentPath: string;
+  partPath: string;
+  history: PublishHistory | undefined;
+  forceAll: boolean;
+  excludePatterns: string[];
+  baseDir: string;
+  assignmentId: string;
+  partId: string;
+  /** True when the asnlib guard refuses `asnlib`: its refusal wins, so it is not verified. */
+  asnlibRefused: () => Promise<boolean>;
+}): Promise<Map<DirectoryType, BlockedDirectory>> {
+  const refused = new Map<DirectoryType, BlockedDirectory>();
+  const refuse = (dir: DirectoryType, check: NonNullable<BlockedDirectory['check']>, detail: string): void => {
+    refused.set(dir, { dir, reason: 'layout-unverified', check, detail });
+  };
+  const state = args.history?.content_state;
+  if (state === undefined) { return refused; }
+  const zipState = newZipPartState();
+  for (const dir of args.dirs) {
+    const key = path.join(args.assignmentPath, args.partPath, dir);
+    // Own keys only: a hand-edited `__proto__` must not read as a stored value.
+    const value = Object.hasOwn(state, key) ? state[key] : undefined;
+    if (value === undefined || value === INCOMPLETE_PULL_MARKER) { continue; }
+    if (isTrusted(value, sourceOf(args.history?.content_source, key), args.layout)) { continue; }
+    await assertConfinedToWorkspace(args.baseDir, key);
+    const local = await calculateDirectoryHash(path.resolve(args.baseDir, key), args.excludePatterns);
+    if (!args.forceAll && local === value) { continue; }
+    if (dir === 'asnlib' && await args.asnlibRefused()) { continue; }
+    if (args.layout.source === 'unproven') {
+      refuse(dir, 'layout-unknown', args.layout.reason ?? 'the layout is unknown');
+    } else if (!isContentHash(value)) {
+      refuse(dir, 'mismatch', 'nothing to compare');
+    } else {
+      const outcome = await args.check.verify({
+        assignmentId: args.assignmentId, partId: args.partId, dir, layout: args.layout, storedHash: value, zipState,
+      });
+      if (!outcome.verified) { refuse(dir, outcome.check, outcome.reason); }
+    }
+  }
+  return refused;
 }
 
 /**
@@ -285,11 +350,23 @@ export async function reconcile(
      * under `--assignment`.
      */
     asnlibGuard?: { courseAssignments: Assignment[] };
+    /**
+     * Resolve each part's layout and refuse untrusted directories that do not
+     * verify (spec "Push"). Only push sets this; pull's inspection does not.
+     * The asnlib guard reads its root evidence from the same resolver.
+     */
+    layoutCheck?: LayoutCheck;
   } = {}
 ): Promise<ReconciliationPlan> {
   const events: EventSink = options.events ?? new LoggerEventSink();
+  const layoutCheck = options.layoutCheck;
+  const courseId = config.vocareum.course_id;
   const guard: AsnlibGuardState | undefined = options.asnlibGuard !== undefined
-    ? { client, courseId: config.vocareum.course_id, cache: new Map() }
+    ? {
+      resolver: layoutCheck?.resolver ?? createPartLayoutResolver((assignmentId, partId) => listDirectoryBounded(
+        client, courseId, assignmentId, partId, '/', { remaining: ROOT_LISTING_CAP },
+      )),
+    }
     : undefined;
   const courseAssignments = options.asnlibGuard?.courseAssignments ?? [];
   events.emit({ level: 'info', message: 'Fetching current state from Vocareum...' });
@@ -435,8 +512,10 @@ export async function reconcile(
 
           let metadataChanged = false;
           let cleanupIgnored = false;
+          let remoteLabtype = remoteParts.find((p) => p.id === mapping.apiPartId)?.labtype;
           if (shouldSyncPartSettings(config, configAssignment, configPart)) {
             const fullPart = await getPart(client, config.vocareum.course_id, remoteAssignment.id, mapping.apiPartId);
+            remoteLabtype = fullPart.labtype ?? remoteLabtype;
             cleanupIgnored = cleanupTimeIgnoredByServer(configPart, fullPart);
             if (cleanupIgnored) {
               events.emit({
@@ -501,6 +580,46 @@ export async function reconcile(
           const effectiveDirs = directoriesForPart(config, configPart);
 
           const excludePatterns = publishExcludePatterns(config);
+          const baseDir = options.workspaceRoot ?? process.cwd();
+          const remoteAssignmentId = remoteAssignment.id;
+          const partLabel = path.join(configAssignment.path, configPart.path);
+          const asnlibKey = path.join(configAssignment.path, configPart.path, 'asnlib');
+          // On update the part itself is the asnlib guard's evidence: the part
+          // the mapping found, which may differ from the stored upload ID (S13).
+          const guardEvidence = (): EvidencePart => ({
+            assignmentId: remoteAssignmentId, partId: mapping.apiPartId, label: partLabel,
+          });
+
+          // L comes from the part the upload targets: the stored ID, filled
+          // above when it was blank.
+          const uploadPartId = configPart.part_id ?? mapping.apiPartId;
+          let layout: PartLayout | undefined;
+          let refused = new Map<DirectoryType, BlockedDirectory>();
+          if (layoutCheck !== undefined) {
+            layout = await layoutCheck.resolver.resolve({
+              configArchitecture: config.vocareum.architecture,
+              labtype: remoteLabtype ?? configPart.settings?.labtype,
+              assignmentId: remoteAssignmentId,
+              partId: uploadPartId,
+              label: partLabel,
+            });
+            refused = await gateUntrustedDirectories({
+              check: layoutCheck,
+              layout,
+              dirs: effectiveDirs,
+              assignmentPath: configAssignment.path,
+              partPath: configPart.path,
+              history: lastPublishHistory,
+              forceAll: options.forceAll === true,
+              excludePatterns,
+              baseDir,
+              assignmentId: remoteAssignmentId,
+              partId: uploadPartId,
+              asnlibRefused: async () => guard !== undefined &&
+                (await asnlibRefusal(guard, guardEvidence(), asnlibKey)) !== undefined,
+            });
+          }
+
           const detected = await detectChangedDirectories(
             configAssignment.path,
             configPart.path,
@@ -508,25 +627,23 @@ export async function reconcile(
             lastPublishHistory,
             options.forceAll,
             excludePatterns,
-            options.workspaceRoot ?? process.cwd()
+            baseDir,
+            refused,
           );
+          // A refused directory has no hash here: nothing may read it as uploadable.
           const dirHashes = detected.hashes;
-          const blockedDirs: BlockedDirectory[] = detected.blockedDirs.map(
-            (dir): BlockedDirectory => ({ dir, reason: 'incomplete-pull' }),
-          );
-          const remoteAssignmentId = remoteAssignment.id;
+          // Each block keeps its own reason.
+          const blockedDirs: BlockedDirectory[] = [...detected.blockedDirs];
           const { changedDirs, refusal: asnlibRefusalMessage } = await guardAsnlib(
             guard,
             detected.changedDirs,
             blockedDirs,
-            // On update the part itself is the evidence.
-            () => ({
-              assignmentId: remoteAssignmentId,
-              partId: mapping.apiPartId,
-              label: path.join(configAssignment.path, configPart.path),
-            }),
-            path.join(configAssignment.path, configPart.path, 'asnlib'),
+            guardEvidence,
+            asnlibKey,
           );
+          const layoutFields = layout !== undefined
+            ? { apiArchitecture: layout.architecture, layoutSource: layout.source }
+            : {};
           if (asnlibRefusalMessage !== undefined) {
             // Its hash must not travel with the plan: nothing may read it as uploadable.
             delete dirHashes.asnlib;
@@ -585,6 +702,7 @@ export async function reconcile(
               rubricReadFailed,
               blockedDirectories: blockedDirs.length > 0 ? blockedDirs : undefined,
               ...(asnlibRefusalMessage !== undefined ? { asnlibRefusal: asnlibRefusalMessage } : {}),
+              ...layoutFields,
               reason: reasons.join('; ')
             });
           } else {
@@ -592,6 +710,7 @@ export async function reconcile(
               type: 'skip',
               part: configPart,
               contentChanged: false,
+              ...layoutFields,
             });
           }
         }
@@ -627,6 +746,15 @@ export async function reconcile(
           () => firstConfiguredPart(courseAssignments),
           path.join(configAssignment.path, part.path, 'asnlib'),
         );
+        // No part ID exists yet: the configured architecture, else the guess,
+        // and never a listing (the resolver lists nothing without IDs).
+        const createLayout = layoutCheck !== undefined
+          ? await layoutCheck.resolver.resolve({
+            configArchitecture: config.vocareum.architecture,
+            labtype: part.settings?.labtype,
+            label: path.join(configAssignment.path, part.path),
+          })
+          : undefined;
         partActions.push({
           type: 'create',
           part,
@@ -634,6 +762,9 @@ export async function reconcile(
           changedDirectories: createDirs,
           ...(blocked.length > 0 ? { blockedDirectories: blocked } : {}),
           ...(refusal !== undefined ? { asnlibRefusal: refusal } : {}),
+          ...(createLayout !== undefined
+            ? { apiArchitecture: createLayout.architecture, layoutSource: createLayout.source }
+            : {}),
         });
       }
     }

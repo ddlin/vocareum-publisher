@@ -28,6 +28,7 @@ import {
   type DirectoryType,
   type PublishHistory,
 } from '../types/config';
+import type { BlockedDirectory } from '../types/state';
 
 /**
  * Local content-sync status.
@@ -221,9 +222,10 @@ export interface ChangedDirectoriesResult {
   changedDirs: DirectoryType[];
   /** Hash computed for every directory in the input set (changed or not). */
   hashes: Record<string, string>;
-  /** Directories whose last pull was incomplete (INCOMPLETE_PULL_MARKER).
-   *  Never in `changedDirs`: push must not upload them. */
-  blockedDirs: DirectoryType[];
+  /** Directories push must not upload: first those whose last pull was
+   *  incomplete (INCOMPLETE_PULL_MARKER, reason `incomplete-pull`), then the
+   *  caller's refusals. Never in `changedDirs`, never in `hashes`. */
+  blockedDirs: BlockedDirectory[];
 }
 
 /**
@@ -245,7 +247,8 @@ export async function detectChangedDirectories(
   lastPublishHistory?: PublishHistory,
   forceAll: boolean = false,
   excludePatterns: string[] = [],
-  baseDir: string = '.'
+  baseDir: string = '.',
+  refused: ReadonlyMap<DirectoryType, BlockedDirectory> = new Map(),
 ): Promise<ChangedDirectoriesResult> {
   // Confinement comes first — including under forceAll, whose returned list
   // the publisher will read and upload.
@@ -254,10 +257,17 @@ export async function detectChangedDirectories(
   const hashes: Record<string, string> = {};
   // Checked before forceAll: --force-all re-uploads everything, which is
   // exactly the reset:1 upload that would delete the files the pull missed.
-  const blockedDirs = directories.filter(
+  // Refusals (push's layout check) leave before forceAll too, for the same
+  // reason. An incomplete pull keeps its own block over a refusal.
+  const incomplete = directories.filter(
     dir => lastPublishHistory?.content_state?.[path.join(assignmentPath, partPath, dir)] === INCOMPLETE_PULL_MARKER
   );
-  const uploadable = directories.filter(dir => !blockedDirs.includes(dir));
+  const blockedDirs: BlockedDirectory[] = [
+    ...incomplete.map((dir): BlockedDirectory => ({ dir, reason: 'incomplete-pull' })),
+    ...directories.filter((dir) => !incomplete.includes(dir) && refused.has(dir))
+      .map((dir) => refused.get(dir) as BlockedDirectory),
+  ];
+  const uploadable = directories.filter(dir => !blockedDirs.some((b) => b.dir === dir));
 
   if (forceAll) {
     // Under forceAll every directory is considered changed.  Still compute
@@ -271,13 +281,14 @@ export async function detectChangedDirectories(
   }
 
   if (!lastPublishHistory?.content_state) {
-    // No history: all directories are considered changed.
-    for (const dir of directories) {
+    // No history: all directories are considered changed (none can be
+    // blocked, as both kinds of block are read from history).
+    for (const dir of uploadable) {
       const key = path.join(assignmentPath, partPath, dir);
       await assertConfinedToWorkspace(baseDir, key);
       hashes[dir] = await calculateDirectoryHash(path.resolve(baseDir, key), excludePatterns);
     }
-    return { changedDirs: directories, hashes, blockedDirs };
+    return { changedDirs: uploadable, hashes, blockedDirs };
   }
 
   const changedDirs: DirectoryType[] = [];

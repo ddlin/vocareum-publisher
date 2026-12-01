@@ -7,6 +7,7 @@
 import type { Assignment, Part, DirectoryType, Config } from './config';
 import type { RubricSyncPlan, RemoteRubric } from './api';
 import type { DirectoryBlockedReason } from '../core/diagnostics';
+import type { LayoutSource } from '../core/provenance';
 
 /**
  * A directory push refuses to upload, and why. `dir` is the path within the
@@ -15,6 +16,10 @@ import type { DirectoryBlockedReason } from '../core/diagnostics';
 export interface BlockedDirectory {
   dir: DirectoryType;
   reason: DirectoryBlockedReason;
+  /** `layout-unverified` only: which check refused it (picks the message). */
+  check?: 'mismatch' | 'zip' | 'layout-unknown';
+  /** `layout-unverified` only: the sanitized reason shown in the message. */
+  detail?: string;
 }
 
 /**
@@ -97,8 +102,15 @@ export interface PartAction {
    *    the pull missed.
    *  - `container-asnlib`: `asnlib` on a course not positively Elite, where an
    *    upload could replace the `docs`/`data` aliases it holds.
+   *  - `layout-unverified`: its stored hash is untrusted and could not be
+   *    verified against Vocareum's copy (`check` says why).
    *  Never in `changedDirectories`. */
   blockedDirectories?: BlockedDirectory[];
+  /** The architecture whose paths this part's uploads use: configured, proven
+   *  from the part's root, or the labtype guess. Set by push planning only. */
+  apiArchitecture?: 'elite' | 'container';
+  /** How `apiArchitecture` was established. Set by push planning only. */
+  layoutSource?: LayoutSource;
   /** The refusal message for a `container-asnlib` block, naming the evidence
    *  (or its absence) the reconciler saw. Shown in the plan summary and emitted
    *  as `directory_blocked` by executePush. */

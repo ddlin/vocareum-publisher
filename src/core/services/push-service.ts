@@ -24,7 +24,10 @@ import type {
 import type { HistorySettingChange, HistoryFileChange, HistoryRubricChange, AssignmentSettings } from '../../types/config';
 import type { PublishResult, ReconciliationPlan, PartAction, BlockedDirectory } from '../../types/state';
 import { screenExcludedDeletes } from '../excluded-deletes';
-import { reconcile, displayPlan } from '../reconciler';
+import { reconcile, displayPlan, type LayoutVerifyArgs } from '../reconciler';
+import { createPartLayoutResolver, emitLayoutUnproven } from '../part-layout';
+import { verifyDirectory, type VerifyOutcome } from '../layout-verification';
+import { resolvePullZipSettings } from '../../utils/zip-switches';
 import { warnEvent } from '../diagnostics';
 import {
   assertConfinedToWorkspace,
@@ -45,7 +48,7 @@ import { ForbiddenError } from '../../api/client';
 import { UsageError } from '../../utils/command-failure';
 import { mapParts } from '../mapper';
 import { readDirectory as readLocalDirectory, syncDirectory } from '../uploader';
-import { listFiles, probeRemoteDirectory } from '../../api/content';
+import { listDirectoryBounded, listFiles, probeRemoteDirectory } from '../../api/content';
 import { commitChanges, getCommitSha, getGitUserName } from '../../utils/git';
 import { mapAssignmentSettings, mapPartSettings } from '../../utils/settings';
 import type { UnknownFieldReporter } from '../../utils/unknown-field-reporter';
@@ -218,8 +221,10 @@ import { writePartSettingsWithFallback } from './part-settings-writer';
  * The message for one refused directory. Shared by the plan summary and the
  * execute-time `directory_blocked`, so the user confirms against the same text
  * the run then reports.
+ *
+ * @internal Exported for testing
  */
-function blockedDirectoryMessage(
+export function blockedDirectoryMessage(
   assignment: { path: string; name: string },
   partAction: Pick<PartAction, 'part' | 'asnlibRefusal'>,
   block: BlockedDirectory,
@@ -231,6 +236,22 @@ function blockedDirectoryMessage(
       `Not pushing \`${dirKey}\`: this is a Container course, where \`asnlib\` holds aliases of ` +
       '`docs` and `data`. Uploading it could replace those aliases on Vocareum. ' +
       'vocgit refuses it until this is verified.';
+  }
+  if (block.reason === 'layout-unverified') {
+    // Texts from the spec's "Push → Messages"; `detail` is already sanitized.
+    const reason = block.detail ?? 'unknown';
+    if (block.check === 'layout-unknown') {
+      return `Not pushing ${dirKey}: vocgit could not list this part's workspace (${reason}), ` +
+        'so it cannot check the directory before replacing it. Retry, or set `vocareum.architecture`.';
+    }
+    if (block.check === 'zip') {
+      return `Not pushing ${dirKey}: vocgit could not read Vocareum's copy of it as a zip (${reason}), ` +
+        'so it cannot check the directory before replacing it. Retry later; if it keeps failing, see ' +
+        '\'Layout check after upgrading\' in the README.';
+    }
+    return `Not pushing ${dirKey}: Vocareum's copy does not match what vocgit last recorded for it ` +
+      `(key \`${dirKey}\`). Uploading would replace Vocareum's copy and delete files that are only there. ` +
+      `Run \`vocgit pull --content --assignment ${assignment.name}\` and review the differences first.`;
   }
   // Uploading uses reset:1, which clears the directory on Vocareum first:
   // pushing a partially-pulled directory would delete every remote file
@@ -314,6 +335,21 @@ export async function planPush(
 
   events.emit({ level: 'info', message: 'Analyzing changes...' });
 
+  // One resolver per run: commands create it so planning and execution share
+  // its listings; a caller without one gets a run-local one here.
+  const courseId = workingConfig.vocareum.course_id;
+  const resolver = ctx.partLayouts ?? createPartLayoutResolver(
+    (a, p) => listDirectoryBounded(ctx.client, courseId, a, p, '/', { remaining: 1000 }),
+  );
+  const pushExcludePatterns = publishExcludePatterns(workingConfig);
+  // Read here, before reconcile: a typo is a usage error for the whole run,
+  // not a part failure. Only the timeout applies; verification is zip-only
+  // whatever VOCAREUM_PULL_ZIP says.
+  const zipTimeoutMs = resolvePullZipSettings().timeoutMs;
+  const verify = (args: LayoutVerifyArgs): Promise<VerifyOutcome> => verifyDirectory({
+    ...args, client: ctx.client, courseId, events, timeoutMs: zipTimeoutMs, pushExcludePatterns,
+  });
+
   const reconPlan = await reconcile(workingConfig, ctx.client, lastHistory, {
     forceAll: req.forceAll,
     onMissingId: req.onMissingId,
@@ -323,7 +359,9 @@ export async function planPush(
     // Unfiltered: a created assignment's evidence is the first configured part
     // of the whole course, even when --assignment selects only the new one.
     asnlibGuard: { courseAssignments: effectiveConfig.assignments },
+    layoutCheck: { resolver, verify },
   });
+  emitLayoutUnproven(events, resolver);
 
   if (assignmentFilters.length > 0 || partFilters.length > 0) {
     reconPlan.orphanedInVocareum = [];

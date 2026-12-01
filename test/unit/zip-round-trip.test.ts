@@ -295,6 +295,20 @@ function labTree(): FakeVocareumTree {
     .file('/voc/docs/README.md', '# Lab\n');
 }
 
+/**
+ * Mark every stored hash as recorded by a push, so push planning trusts it
+ * instead of verifying it against the fake tree. These tests are about the
+ * pull/push round trip, not verification (its own tests cover it), and
+ * verification's zip read does not take the world's fake S3 `http`.
+ */
+async function trustHistory(w: World): Promise<void> {
+  await w.editConfig((c) => {
+    const entry = c.publish_history?.[0];
+    if (entry?.content_state === undefined) { return; }
+    entry.content_source = Object.fromEntries(Object.keys(entry.content_state).map((k) => [k, 'push' as const]));
+  });
+}
+
 let worlds: World[] = [];
 async function world(tree: FakeVocareumTree = labTree()): Promise<World> {
   const w = new World(tree);
@@ -430,6 +444,7 @@ describe('S30 round-trip matrix: added, removed, changed, unchanged via zip', ()
     expect(w.tree.requests('list', '/resource/asnlib')).toHaveLength(listedBefore);
     expect(diffs(run)).toEqual([]);
     await w.write('asnlib/grader.py', 'local edit\n');
+    await trustHistory(w);
     const pushed = await w.push({ forceAll: true });
     expect(uploadedTargets(w)).not.toContain('asnlib');
     expect(pushed.plan.intent.assignments[0].parts[0].blockedDirectories ?? []).toEqual([]);
@@ -846,6 +861,7 @@ describe('S30 round-trip matrix: push round trip', () => {
   it('import via zip, edit one startercode file, push: the reset upload holds exactly the imported files plus the edit', async () => {
     const w = await imported();
     await w.write('startercode/main.py', 'print("edited")\n');
+    await trustHistory(w);
     const run = await w.push();
     expect(blocked(run.events)).toEqual([]);
     expect(w.puts).toEqual([{
