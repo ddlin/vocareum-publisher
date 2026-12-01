@@ -458,7 +458,8 @@ for those, for example `VOCAREUM_MAX_DOWNLOAD_FILES=50000 vocgit pull --batch`.
 **An incomplete pull exits 6 (partial).** If an import cannot download some
 remote files, vocgit still writes the files that did arrive and saves the
 assignment to `vocareum.yaml`, but it marks the import `INCOMPLETE`, adds a
-`Not downloaded` count to the summary, records the run in `publish_history` as
+`Not downloaded` count to the summary (directories Vocareum reports absent are
+counted apart, as `Not read`), records the run in `publish_history` as
 `failed` (listing the missed paths), and exits 6. An import that fails outright
 is not saved, is counted under `Import failed`, and also exits 6. If vocgit
 cannot read an assignment's settings, or `--content` cannot finish the drift
@@ -1105,7 +1106,7 @@ Push does not upload `asnlib` unless the course root is positively Elite (it lis
 
 If vocgit cannot tell, it refuses too, and says what it saw (for example, a failed root listing or an unrecognised root). After a failed root listing, the message names the part whose root it listed (the first configured part, when the assignment is new), says `asnlib` was refused this time, and says the next push checks again. If that part no longer exists on Vocareum, fix or remove it in `vocareum.yaml`. An unrecognised root is refused on every push until vocgit recognises it, and the message asks you to report that root listing. For the first assignment of a new repo, no part exists yet to check. The message says the next push checks the new part. Then `asnlib` is uploaded only if the course is Elite.
 
-- A refused `asnlib` that has been pushed before is marked `push-incomplete` and planned again on the next push; one that has never been pushed is not marked. `asnlib/publicdata` is a Vocareum-managed link and is not treated as a pull failure. The run reports `partial` and exits 6.
+- When push updates an assignment, a refused `asnlib` is marked `push-incomplete` and planned again on the next push only when vocgit's recorded hash for it is trusted: written by a push, or by a complete zip read through the part's known layout. When push creates an assignment, a refused `asnlib` with any recorded value except `incomplete-pull` is marked, because the new assignment holds the template's copy. An `asnlib` vocgit has never recorded stays unrecorded, and the guard decides again on the next push. `asnlib/publicdata` is a Vocareum-managed link and is not treated as a pull failure. The run reports `partial` and exits 6.
 - The plan summary always lists blocked directories with their reason, including a directory blocked by an incomplete pull.
 - `vocgit status` does not run this check, and still shows a changed `asnlib` as needing publish.
 - The copy Vocareum makes from a template when you create an assignment is not refused.

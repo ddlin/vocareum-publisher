@@ -43,7 +43,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`asnlib/publicdata` is a Vocareum-managed link**, so it no longer counts as a
   pull failure.
 - A refused `asnlib` that has never been pushed is no longer marked
-  `push-incomplete`.
+  `push-incomplete`. On update it is marked only when vocgit's recorded hash is
+  trusted; when push creates an assignment, any recorded value except
+  `incomplete-pull` is marked, so the new assignment gets `asnlib` on a later
+  push instead of keeping the template's copy.
+- A pull's summary counts directories Vocareum reports absent apart from files
+  (`Not read`), instead of as files that could not be downloaded; `--json`
+  carries it as `applied.directoriesNotRead`.
 
 ### Changed
 - A directory that push refuses (including `layout-unverified`) makes the run
