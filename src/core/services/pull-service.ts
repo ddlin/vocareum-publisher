@@ -20,13 +20,14 @@ import {
 import { reconcile } from '../reconciler';
 import { getAssignment } from '../../api/assignments';
 import { listParts, getPart } from '../../api/parts';
-import { downloadContent, type DownloadFailure } from '../../api/content';
+import { downloadContent, listDirectoryBounded, type DownloadFailure } from '../../api/content';
 import {
   pathExists,
   ensureDirectory,
   writeFile,
   writeFileUnderBase,
   calculateDirectoryHash,
+  hashFileMap,
   validatePath,
   readDirectory,
   compileExcludedPathMatcher,
@@ -39,9 +40,6 @@ import { UnknownFieldReporter } from '../../utils/unknown-field-reporter';
 import {
   normalizeSubmissionFilters,
   DEFAULT_PART_DIRECTORIES,
-  ELITE_DIRECTORIES,
-  CONTAINER_DIRECTORIES,
-  resolveArchitecture,
 } from '../../types/config';
 import type { Assignment, Config, Part, DirectoryType, AssignmentSettings, PartSettings, SubmissionFilters, Rubric } from '../../types/config';
 import type { OrphanedEntity, StaleAssignment } from '../../types/state';
@@ -66,6 +64,15 @@ import { UsageError } from '../../utils/command-failure';
 import { createRubricFetcher, type RubricFetcher } from './rubric-fetcher';
 import { warnEvent, type WarnFn } from '../diagnostics';
 import type { PullZipSettings } from '../../utils/zip-switches';
+import { pullSourceFor, type ContentSource, type LayoutSource, type ProvenanceLayout } from '../provenance';
+import {
+  absentCountsAsEmpty,
+  createPartLayoutResolver,
+  emitLayoutUnproven,
+  layoutDirectories,
+  type PartLayout,
+  type PartLayoutResolver,
+} from '../part-layout';
 
 // ── Re-exported helpers (used by pull.ts resolver) ──────────────────────────
 
@@ -96,25 +103,126 @@ export function resolvePartPath(
   return candidate;
 }
 
+/**
+ * What a pull reads for a part: the configured directories (or the layout's
+ * default set) through the part layout's API architecture.
+ *
+ * @param layout - The part's resolved layout.
+ * @param configuredDirectories - The part's `directories`, when set.
+ */
 export function getDownloadPlan(
-  architecture: 'elite' | 'container' | undefined,
-  labtype: string | null | undefined,
+  layout: PartLayout,
   configuredDirectories?: DirectoryType[]
-): { directories: DirectoryType[]; architecture?: 'elite' | 'container' } {
-  const resolvedArchitecture = resolveArchitecture(architecture, labtype);
+): { directories: DirectoryType[]; architecture: 'elite' | 'container'; layoutSource: LayoutSource } {
+  return {
+    directories: configuredDirectories ?? layout.defaultDirectories,
+    architecture: layout.architecture,
+    layoutSource: layout.source,
+  };
+}
 
-  if (configuredDirectories !== undefined) {
-    return { directories: configuredDirectories, architecture: resolvedArchitecture };
-  }
+/**
+ * Directories the API reported absent that do not count as empty (spec
+ * "Absent is empty only on a proven layout"): every absent one under an
+ * `unproven` or `config` layout, and one a proven layout lacks. Pull never
+ * reads, diffs, scaffolds or hashes them.
+ *
+ * @param layout - The part's resolved layout.
+ * @param absent - The directories `downloadContent` reported absent.
+ */
+export function unreadDirectories(layout: PartLayout, absent: readonly DirectoryType[]): DirectoryType[] {
+  return [...new Set(absent)].filter((dir) => !absentCountsAsEmpty(layout, dir));
+}
 
-  if (resolvedArchitecture === 'elite') {
-    return { directories: ELITE_DIRECTORIES, architecture: resolvedArchitecture };
-  }
-  if (resolvedArchitecture === 'container') {
-    return { directories: CONTAINER_DIRECTORIES, architecture: resolvedArchitecture };
-  }
+/** The one import failure recorded for an unread directory. */
+const UNREAD_IMPORT_REASON = 'Vocareum reports this directory absent; it was not read';
 
-  return { directories: DEFAULT_PART_DIRECTORIES, architecture: resolvedArchitecture };
+/** The drift check's skip reason for an unread directory. */
+function unreadDriftReason(dir: DirectoryType): string {
+  return `Vocareum reports ${dir}/ absent for this part; it was not read, and nothing local was changed`;
+}
+
+/**
+ * What one directory's pull read proves, for the `content_source` written
+ * beside the value a pull stores (spec writer table, pull/import rows).
+ */
+export interface DirectoryRead {
+  layout: ProvenanceLayout;
+  /** Unfiltered, complete, read from the disk (zip, no `?filename=` bytes). */
+  cleanDiskRead: boolean;
+  /** `hashFileMap` of what the read returned for the directory. */
+  readHash: string;
+}
+
+/**
+ * Each read directory's provenance facts. A directory is a clean disk read
+ * only when the read had no exclude patterns and the zip on, no file of it
+ * came from `?filename=`, nothing in it failed or was omitted locally, and it
+ * was not unread.
+ */
+function directoryReads(args: {
+  layout: PartLayout;
+  directories: readonly DirectoryType[];
+  files: FileMap;
+  managedLinks: readonly string[];
+  failures: readonly DownloadFailure[];
+  walkFetched: ReadonlySet<DirectoryType>;
+  unread: ReadonlySet<DirectoryType>;
+  omitted?: ReadonlySet<string>;
+  unfilteredZip: boolean;
+}): Map<DirectoryType, DirectoryRead> {
+  const reads = new Map<DirectoryType, DirectoryRead>();
+  const layout: ProvenanceLayout = { source: args.layout.source, architecture: args.layout.architecture };
+  for (const dir of args.directories) {
+    if (args.unread.has(dir)) { continue; }
+    const prefix = `${dir}/`;
+    const relative: FileMap = {};
+    for (const [key, bytes] of Object.entries(args.files)) {
+      if (!key.startsWith(prefix) || managedLinkCovering(key, args.managedLinks) !== undefined) { continue; }
+      relative[key.slice(prefix.length)] = bytes;
+    }
+    const failed = args.failures.some((f) => f.path === dir || f.path.startsWith(prefix));
+    reads.set(dir, {
+      layout,
+      cleanDiskRead: args.unfilteredZip && !failed && !args.walkFetched.has(dir) && !(args.omitted?.has(dir) ?? false),
+      readHash: hashFileMap(relative),
+    });
+  }
+  return reads;
+}
+
+/** The source write for a stored value: the read's architecture, or `null` (delete). */
+function sourceWriteFor(read: DirectoryRead | undefined, storedValue: string): ContentSource | null {
+  if (read === undefined) { return null; }
+  return pullSourceFor({ layout: read.layout, cleanDiskRead: read.cleanDiskRead, readHash: read.readHash, storedValue }) ?? null;
+}
+
+/**
+ * The run's resolver: the command's, shared by inspection and apply, or a
+ * run-local one over the context's client.
+ */
+function layoutResolverFor(ctx: PullContext): PartLayoutResolver {
+  const courseId = ctx.effectiveConfig.vocareum.course_id;
+  return ctx.partLayouts ?? createPartLayoutResolver(
+    (a, p) => listDirectoryBounded(ctx.client, courseId, a, p, '/', { remaining: 1000 }),
+  );
+}
+
+/** Labels each resolver has already reported in a `layout_unproven` warning. */
+const reportedUnproven = new WeakMap<PartLayoutResolver, Set<string>>();
+
+/**
+ * Emits `layout_unproven` for the parts not yet reported through this
+ * resolver: inspection reports drift parts; apply reports only parts an
+ * import resolved afterwards.
+ */
+function emitNewLayoutUnproven(events: EventSink, resolver: PartLayoutResolver): void {
+  const reported = reportedUnproven.get(resolver) ?? new Set<string>();
+  reportedUnproven.set(resolver, reported);
+  const fresh = resolver.unproven().filter((p) => !reported.has(p.label));
+  if (fresh.length === 0) { return; }
+  for (const p of fresh) { reported.add(p.label); }
+  emitLayoutUnproven(events, { ...resolver, unproven: () => fresh });
 }
 
 export function slugify(name: string): string {
@@ -242,6 +350,8 @@ export interface ImportResult {
    *  success; each directory containing one is recorded with
    *  INCOMPLETE_PULL_MARKER instead of a hash, so push refuses it. */
   missingFiles: DownloadFailure[];
+  /** `content_source` writes for every `contentState` key: an architecture, or `null` (delete). */
+  sourceWrites: Map<string, ContentSource | null>;
 }
 
 /** An assignment whose content drift check could not finish. */
@@ -265,6 +375,8 @@ export interface HashRefresh {
   directoryAbs: string;
   /** Exclusion-aware local hash of the content the check compared. */
   hash: string;
+  /** What the check's read of the directory proves, for its `content_source`. Never serialized. */
+  read?: DirectoryRead;
 }
 
 /** Represents a single setting that differs between local and remote */
@@ -329,6 +441,9 @@ export interface PartContentDrift {
   /** Marked directories this check could NOT complete (a remote file could not
    *  be written locally). Their marker is kept: never hashed on apply. */
   stillIncompleteDirectories?: DirectoryType[];
+  /** What the check's read of each directory proves, for the `content_source`
+   *  apply writes beside a hash. Never serialized. */
+  directoryReads?: Partial<Record<DirectoryType, DirectoryRead>>;
 }
 
 /** Represents content drift for an assignment */
@@ -739,6 +854,8 @@ async function importAssignment(
   localPath: string,
   verbose: boolean,
   architecture: 'elite' | 'container' | undefined,
+  /** The run's layout resolver; each part's layout comes from its own root. */
+  layouts: PartLayoutResolver,
   skipContent: boolean,
   reporter: UnknownFieldReporter | undefined,
   workspaceRoot: string,
@@ -772,6 +889,9 @@ async function importAssignment(
   const configParts: Part[] = [];
   const takenPartPaths = new Set<string>();
   const missingFiles: DownloadFailure[] = [];
+  /** Per state key: what the part's read proves (absent: no read, e.g. --skip-content). */
+  const readsByKey = new Map<string, DirectoryRead>();
+  const unfilteredZip = zip?.enabled === true && excludes.user.length === 0;
 
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
@@ -789,7 +909,15 @@ async function importAssignment(
     let files: FileMap = {};
     let usedExistingContent = false;
     const partFailures: DownloadFailure[] = [];
-    const downloadPlan = getDownloadPlan(architecture, partSettings.labtype);
+    const layout = await layouts.resolve({
+      configArchitecture: architecture,
+      labtype: partSettings.labtype,
+      assignmentId,
+      partId: part.id,
+      label: path.join(localPath, partPath),
+    });
+    const downloadPlan = getDownloadPlan(layout);
+    let unread: DirectoryType[] = [];
     if (skipContent) {
       // Prefixed per synced directory so readDirectory prunes an excluded tree
       // without opening it (an unreadable venv must not fail the reuse).
@@ -800,6 +928,9 @@ async function importAssignment(
       }
     }
     if (!usedExistingContent) {
+      const managedLinks: string[] = [];
+      const absentDirectories: DirectoryType[] = [];
+      const walkFetchedDirectories = new Set<DirectoryType>();
       files = await downloadContent(
         client,
         courseId,
@@ -807,9 +938,29 @@ async function importAssignment(
         part.id,
         downloadPlan.directories,
         downloadPlan.architecture,
-        undefined,
-        { failures: partFailures, zip, excludePatterns: excludes.user }
+        downloadPlan.layoutSource,
+        {
+          failures: partFailures, zip, excludePatterns: excludes.user,
+          managedLinks, absentDirectories, walkFetchedDirectories,
+        }
       );
+      unread = unreadDirectories(layout, absentDirectories);
+      const reads = directoryReads({
+        layout, directories: downloadPlan.directories, files, managedLinks, failures: partFailures,
+        walkFetched: walkFetchedDirectories, unread: new Set(unread), unfilteredZip,
+      });
+      for (const [dir, read] of reads) {
+        readsByKey.set(partPath === '.' ? path.join(localPath, dir) : path.join(localPath, partPath, dir), read);
+      }
+      // Recorded as a miss so the directory gets INCOMPLETE_PULL_MARKER below:
+      // Vocareum's copy was never read, so no hash can describe it.
+      for (const dir of unread) {
+        events.emit({
+          level: 'warn',
+          message: `${path.join(localPath, partPath, dir)}: ${UNREAD_IMPORT_REASON}; it is recorded as incomplete-pull`,
+        });
+      }
+      partFailures.push(...unread.map((dir) => ({ path: dir, reason: UNREAD_IMPORT_REASON })));
       missingFiles.push(...partFailures.map(f => ({
         path: partPath === '.' ? path.join(localPath, f.path) : path.join(localPath, partPath, f.path),
         reason: f.reason,
@@ -824,7 +975,9 @@ async function importAssignment(
       await writeFilesToDirectory(localAbs, partPath, files, verbose, events);
     }
 
-    await ensurePartDirectories(localAbs, partPath, directories, verbose, events);
+    // An unread directory is not scaffolded: an empty local copy would claim
+    // a state nobody read.
+    await ensurePartDirectories(localAbs, partPath, directories.filter((d) => !unread.includes(d)), verbose, events);
 
     const configPart: Part = {
       part_id: part.id,
@@ -871,6 +1024,7 @@ async function importAssignment(
   };
 
   const contentState: Record<string, string> = {};
+  const sourceWrites = new Map<string, ContentSource | null>();
   for (const configPart of configParts) {
     const partPath = configPart.path;
     const directories = configPart.directories ?? DEFAULT_PART_DIRECTORIES;
@@ -887,12 +1041,14 @@ async function importAssignment(
       // would delete the files that are missing here.
       if (missingFiles.some(f => f.path === stateKey || f.path.startsWith(stateKey + path.sep))) {
         contentState[stateKey] = INCOMPLETE_PULL_MARKER;
+        sourceWrites.set(stateKey, null);
         continue;
       }
 
       try {
         const hash = await calculateDirectoryHash(dirPath, excludes.hashing);
         contentState[stateKey] = hash;
+        sourceWrites.set(stateKey, sourceWriteFor(readsByKey.get(stateKey), hash));
 
         if (verbose) {
           events.emit({ level: 'debug', message: `Content hash for ${stateKey}: ${hash.substring(0, 8)}...` });
@@ -905,7 +1061,7 @@ async function importAssignment(
     }
   }
 
-  return { assignment, contentState, missingFiles };
+  return { assignment, contentState, missingFiles, sourceWrites };
 }
 
 async function detectSettingsDrift(
@@ -1222,11 +1378,17 @@ export async function detectContentDrift(
   /** Receives directories verified identical whose stored hash is stale.
    *  Absent: no directory is hashed and none is refreshed. */
   refreshes?: HashRefresh[],
+  /** The run's layout resolver. Absent: a check-local one over `client`. */
+  layouts?: PartLayoutResolver,
 ): Promise<AssignmentContentDrift[]> {
   const driftList: AssignmentContentDrift[] = [];
   const excludedIds = new Set(config.vocareum.excluded_assignments ?? []);
   const userExcludes = userExcludePatterns(config);
   const remoteZip = pullZipFor(zip, config);
+  const unfilteredZip = remoteZip?.enabled === true && userExcludes.length === 0;
+  const resolver = layouts ?? createPartLayoutResolver(
+    (a, p) => listDirectoryBounded(client, config.vocareum.course_id, a, p, '/', { remaining: 1000 }),
+  );
   // The local side uses the hashing list, so `.gitkeep` and user patterns are
   // never read as remotely deleted.
   const hashingExcludes = publishExcludePatterns(config);
@@ -1255,28 +1417,61 @@ export async function detectContentDrift(
           continue;
         }
 
-        const downloadPlan = getDownloadPlan(
-          config.vocareum.architecture,
-          configPart.settings?.labtype,
-          configPart.directories
-        );
+        const localBasePath = configPart.path === '.'
+          ? assignment.path
+          : path.join(assignment.path, configPart.path);
+        const layout = await resolver.resolve({
+          configArchitecture: config.vocareum.architecture,
+          labtype: configPart.settings?.labtype,
+          assignmentId: assignment.assignment_id,
+          partId: configPart.part_id,
+          label: localBasePath,
+        });
+        const downloadPlan = getDownloadPlan(layout, configPart.directories);
 
         const managedLinks: string[] = [];
-        const remoteFiles = await downloadContent(
+        const absentDirectories: DirectoryType[] = [];
+        const walkFetchedDirectories = new Set<DirectoryType>();
+        const fetchedFiles = await downloadContent(
           client,
           config.vocareum.course_id,
           assignment.assignment_id,
           configPart.part_id,
           downloadPlan.directories,
           downloadPlan.architecture,
-          undefined,
-          { strict: true, managedLinks, zip: remoteZip, excludePatterns: userExcludes }
+          downloadPlan.layoutSource,
+          {
+            strict: true, managedLinks, zip: remoteZip, excludePatterns: userExcludes,
+            absentDirectories, walkFetchedDirectories,
+          }
         );
 
+        // Unread directories (spec "Pull"): Vocareum says absent, and absent
+        // does not count as empty here, so nothing about them is known. They
+        // get no diffs, no scaffold, no hash and no source; each is a skip,
+        // so the run is partial.
+        const unread = new Set(unreadDirectories(layout, absentDirectories));
+        for (const dir of unread) {
+          const reason = unreadDriftReason(dir);
+          if (layout.source === 'part' && !layoutDirectories(layout.architecture).includes(dir)) {
+            warnFn(
+              `Part ${localBasePath}: Vocareum reports ${dir}/ absent, and this part's ${layout.architecture} layout ` +
+              `has no ${dir}/; it was not read, and nothing local was changed. ` +
+              `If the part should not have it, remove it from this part's \`directories\` in vocareum.yaml.`,
+              { code: 'directory_outside_layout', data: { path: localBasePath, directory: dir, architecture: layout.architecture } },
+            );
+          } else {
+            warnFn(`"${assignment.name}" (${localBasePath}): ${reason}`);
+          }
+          skipped?.push({ assignmentName: assignment.name, reason });
+        }
+        const remoteFiles: FileMap = {};
+        for (const [key, bytes] of Object.entries(fetchedFiles)) {
+          if (!unread.has(key.split('/')[0] as DirectoryType)) { remoteFiles[key] = bytes; }
+        }
+        const directories = downloadPlan.directories.filter((dir) => !unread.has(dir));
+
         const fileDiffs: FileDiff[] = [];
-        const localBasePath = configPart.path === '.'
-          ? assignment.path
-          : path.join(assignment.path, configPart.path);
 
         await assertConfinedToWorkspace(workspaceRoot, localBasePath);
         const localBaseAbs = path.resolve(workspaceRoot, localBasePath);
@@ -1298,7 +1493,7 @@ export async function detectContentDrift(
         // directory absent here has no `before` and is never refreshed.
         const checkedHashes = new Map<DirectoryType, string>();
         if (refreshes !== undefined && baseExists) {
-          for (const dir of downloadPlan.directories) {
+          for (const dir of directories) {
             const dirAbs = path.join(localBaseAbs, dir);
             if (!await pathExists(dirAbs) || !await isPathConfinedToBase(localBaseAbs, dirAbs)) { continue; }
             const hash = await directoryHashIfPresent(dirAbs, hashingExcludes);
@@ -1365,7 +1560,6 @@ export async function detectContentDrift(
           }
         }
 
-        const directories = downloadPlan.directories;
         const shadowedByLink = new Set<string>();
         // Directories whose local side was not fully read: never refreshed.
         const unproven = new Set<DirectoryType>();
@@ -1420,6 +1614,11 @@ export async function detectContentDrift(
           skipped?.push({ assignmentName: assignment.name, reason });
         }
 
+        const reads = directoryReads({
+          layout, directories, files: remoteFiles, managedLinks, failures: [],
+          walkFetched: walkFetchedDirectories, unread, omitted: omittedDirs, unfilteredZip,
+        });
+
         // Spec rule 1: a directory is proven identical when every remote file
         // was compared and equal, no local file is extra, and nothing under it
         // was skipped, omitted, unreadable or shadowed by a managed link.
@@ -1444,12 +1643,13 @@ export async function detectContentDrift(
               stateKey,
               directoryAbs: path.join(localBaseAbs, dir),
               hash: after,
+              read: reads.get(dir),
             });
             refreshed.add(dir);
           }
         }
 
-        const markedDirs = downloadPlan.directories.filter(
+        const markedDirs = directories.filter(
           dir => contentState[path.join(localBasePath, dir)] === INCOMPLETE_PULL_MARKER
         );
         // A marked directory proven identical is refreshed instead: its marker
@@ -1472,7 +1672,8 @@ export async function detectContentDrift(
             partPath: configPart.path,
             fileDiffs,
             remoteFiles: safeRemoteFiles,
-            directories: downloadPlan.directories,
+            directories,
+            directoryReads: Object.fromEntries(reads),
             ...(incompleteDirectories.length > 0 ? { incompleteDirectories } : {}),
             ...(stillIncomplete.length > 0 ? { stillIncompleteDirectories: stillIncomplete } : {}),
           });
@@ -1536,6 +1737,7 @@ export async function inspectPull(
   let contentDrift: AssignmentContentDrift[] = [];
   const contentDriftIncomplete: ContentDriftSkip[] = [];
   const hashRefresh: HashRefresh[] = [];
+  const layouts = layoutResolverFor(ctx);
   if (req.content) {
     const scoped = scopeAssignmentsForContent(
       config.assignments,
@@ -1553,8 +1755,10 @@ export async function inspectPull(
       req.zip,
       (message) => events.emit({ level: 'debug', message }),
       hashRefresh,
+      layouts,
     );
   }
+  emitNewLayoutUnproven(events, layouts);
 
   return {
     orphans: plan.orphanedInVocareum,
@@ -1582,6 +1786,7 @@ export async function applyPull(
   const { effectiveConfig: config, client, workspaceRoot, events } = ctx;
   const verbose = req.verbose ?? false;
   const skipContent = req.skipContent ?? false;
+  const layouts = layoutResolverFor(ctx);
   const rubricFetcher = createRubricFetcher(
     client,
     config.vocareum.course_id,
@@ -1612,6 +1817,8 @@ export async function applyPull(
     partRubrics?: Map<string, Rubric[]>;
   }> = new Map();
   const importedContentState: Record<string, string> = {};
+  /** `content_source` writes beside `importedContentState`: `null` deletes the key's source. */
+  const sourceWrites = new Map<string, ContentSource | null>();
   /** Misses from incomplete imports, recorded in publish_history (AGENTS.md #9). */
   const importMisses: DownloadFailure[] = [];
   /** Imports that failed outright: not saved, but recorded in history (AGENTS.md #9). */
@@ -1646,13 +1853,14 @@ export async function applyPull(
           : await resolver.resolveImportPath(issue, suggestedName);
 
         try {
-          const { assignment, contentState, missingFiles } = await importAssignment(
+          const { assignment, contentState, missingFiles, sourceWrites: importSources } = await importAssignment(
             client,
             config.vocareum.course_id,
             orphan,
             finalDirName,
             verbose,
             config.vocareum.architecture,
+            layouts,
             skipContent,
             reporter,
             workspaceRoot,
@@ -1664,6 +1872,7 @@ export async function applyPull(
 
           newAssignments.push(assignment);
           Object.assign(importedContentState, contentState);
+          for (const [key, source] of importSources) { sourceWrites.set(key, source); }
           result.imported++;
           if (missingFiles.length > 0) {
             // Saved so the user keeps what did arrive, but never shown as a
@@ -1971,6 +2180,7 @@ export async function applyPull(
             try {
               const hash = await calculateDirectoryHash(dirPath, excludePatterns);
               importedContentState[stateKey] = hash;
+              sourceWrites.set(stateKey, sourceWriteFor(partDrift.directoryReads?.[dir], hash));
             } catch {
               // Directory may not exist
             }
@@ -2006,12 +2216,16 @@ export async function applyPull(
     const current = await directoryHashIfPresent(entry.directoryAbs, refreshExcludes);
     if (current === entry.hash) {
       importedContentState[entry.stateKey] = current;
+      sourceWrites.set(entry.stateKey, sourceWriteFor(entry.read, current));
       result.hashesRefreshed++;
       events.emit({ level: 'info', message: `Refreshed the stored hash of ${entry.stateKey}/ (no files changed)` });
     } else {
       events.emit({ level: 'info', message: `${entry.stateKey}/ changed during the pull; its stored hash was not refreshed` });
     }
   }
+
+  // Imports resolved their parts after inspection reported its own.
+  emitNewLayoutUnproven(events, layouts);
 
   // ── Write config updates ──────────────────────────────────────────────────
   const hasChanges = newAssignments.length > 0 ||
@@ -2056,6 +2270,16 @@ export async function applyPull(
       ...previousContentState,
       ...importedContentState,
     };
+    // Carried like content_state: every key this run wrote gets its source
+    // written or deleted in the same step; the rest keep theirs.
+    const mergedContentSource: Record<string, ContentSource> = { ...previousEntry?.content_source };
+    for (const [key, source] of sourceWrites) {
+      if (source === null) {
+        delete mergedContentSource[key];
+      } else {
+        mergedContentSource[key] = source;
+      }
+    }
 
     const historyEntry: PublishHistory = {
       timestamp: new Date().toISOString(),
@@ -2067,6 +2291,7 @@ export async function applyPull(
       // A skipped drift check is failed too: its directories were not proven.
       status: historyFailed.length > 0 ? 'failed' : 'success',
       content_state: mergedContentState,
+      ...(Object.keys(mergedContentSource).length > 0 ? { content_source: mergedContentSource } : {}),
       // Push owns these and seeds its next run from the newest entry: a pull
       // entry that dropped them would make the next push re-send every
       // accepted-unverified setting and re-plan size-tracked files.

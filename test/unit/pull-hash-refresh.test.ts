@@ -191,8 +191,10 @@ describe('hash refresh: service', () => {
 
     expect(run.inspection.contentDrift).toEqual([]);
     expect(run.inspection.hashRefresh).toEqual([
-      { assignmentName: 'Asn One', stateKey: KEY, directoryAbs: abs('asn1/data'), hash: withoutVenv },
+      expect.objectContaining({ assignmentName: 'Asn One', stateKey: KEY, directoryAbs: abs('asn1/data'), hash: withoutVenv }),
     ]);
+    // Exclude patterns filtered the read: the refreshed hash gets no source.
+    expect(run.inspection.hashRefresh?.[0].read?.cleanDiskRead).toBe(false);
     expect(storedState(run.update)?.[KEY]).toBe(withoutVenv);
     expect(run.update.mock.calls[0][0].publish_history[0].status).toBe('success');
     expect(run.result.hashesRefreshed).toBe(1);

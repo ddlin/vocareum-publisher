@@ -58,6 +58,8 @@ vi.mock('../../src/core/config', () => ({
 vi.mock('../../src/utils/files', async () => ({
   // Pure matcher used by the pull service: the real one.
   compileExcludedPathMatcher: (await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')).compileExcludedPathMatcher,
+  // Pure: the hash of a read, for its content_source. The real one.
+  hashFileMap: (await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')).hashFileMap,
   pathExists: vi.fn().mockResolvedValue(false),
   readFile: vi.fn().mockResolvedValue('content'),
   ensureDirectory: vi.fn().mockResolvedValue(undefined),
@@ -170,14 +172,14 @@ const fullPartBeta1 = {
 };
 
 // File listing for each directory: empty (no files to download)
-// downloadContent calls listFilesByApiPath for each of 7 DEFAULT_PART_DIRECTORIES.
+// downloadContent calls listFilesByApiPath for each of the part's directories.
 // Returning an empty list means no files to download (avoids extra file-fetch calls).
 const emptyFileList = { files: [] };
 
 /**
  * Enqueue the responses for one orphan's importAssignment call.
- * Sequence: getAssignment, listParts, getPart, then 7x listFiles (one per
- * DEFAULT_PART_DIRECTORY), then listRubrics.
+ * Sequence: getAssignment, listParts, getPart, the part's root listing (two
+ * pages), then 5x listFiles (one per CONTAINER_DIRECTORY), then listRubrics.
  */
 function enqueueImportOrphan(
   rec: RecordingClient,
@@ -188,9 +190,13 @@ function enqueueImportOrphan(
   rec.enqueue(fullAssignment); // getAssignment
   rec.enqueue(parts);          // listParts
   rec.enqueue(fullPart);       // getPart (for part[0])
-  // downloadContent: listFilesByApiPath for 7 DEFAULT_PART_DIRECTORIES
-  // startercode, scripts, docs, data, private, lib, asnlib
-  for (let i = 0; i < 7; i++) {
+  // The part's root listing (page 0, then the empty page 1): a Container root,
+  // so the part's layout is proven and its default set is the Container one.
+  rec.enqueue({ files: ['resource', 'voc', 'work'] });
+  rec.enqueue(emptyFileList);
+  // downloadContent: listFilesByApiPath for the 5 CONTAINER_DIRECTORIES
+  // docs, scripts, startercode, private, data
+  for (let i = 0; i < 5; i++) {
     rec.enqueue(emptyFileList);
   }
   rec.enqueue({ status: 'success', rubrics: [], total_records: 0 }); // listRubrics

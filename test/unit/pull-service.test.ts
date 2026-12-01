@@ -72,6 +72,9 @@ vi.mock('../../src/api/parts', () => ({
 // ── mock content API ───────────────────────────────────────────────────────────
 vi.mock('../../src/api/content', () => ({
   downloadContent: mockDownloadContent,
+  // The part root listing behind each part's layout: a Container root, so
+  // nothing here is unproven and no layout_unproven warning joins the events.
+  listDirectoryBounded: vi.fn().mockResolvedValue({ rawPages: [['resource/', 'voc/', 'work/']], complete: true }),
 }));
 
 // ── mock rubrics API ───────────────────────────────────────────────────────────
@@ -86,6 +89,7 @@ vi.mock('../../src/utils/files', () => ({
   writeFile: vi.fn().mockResolvedValue(undefined),
   writeFileUnderBase: vi.fn().mockResolvedValue(undefined),
   calculateDirectoryHash: vi.fn().mockResolvedValue('hash-abc123'),
+  hashFileMap: vi.fn().mockReturnValue('read-hash'),
   validatePath: vi.fn(),
   readDirectory: vi.fn().mockResolvedValue({}),
   compileExcludedPathMatcher: vi.fn(() => () => false),

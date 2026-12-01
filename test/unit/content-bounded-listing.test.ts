@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { listDirectoryBounded, NotAFileListingError } from '../../src/api/content';
 import { OverloadError, type VocareumClient } from '../../src/api/client';
-import { resolveCourseRootEvidence, ROOT_LISTING_FAILED } from '../../src/core/course-architecture';
+import { ROOT_LISTING_FAILED } from '../../src/core/course-architecture';
+import { createPartLayoutResolver } from '../../src/core/part-layout';
 
 /** Pages of entries per dir; an unlisted page answers an empty listing. */
 function fake(pages: Record<string, unknown[][]>) {
@@ -66,9 +67,9 @@ describe('listDirectoryBounded', () => {
     // Nothing after the unparseable page is read.
     expect(calls.map(c => c.page)).toEqual([0, 1]);
     // The root guard therefore never reads it as Elite.
-    const evidence = await resolveCourseRootEvidence(
-      (partId) => listDirectoryBounded(client, 'c', 'a', partId, '/', { remaining: 1000 }), 'p', new Map(), 'c',
-    );
+    const evidence = await createPartLayoutResolver(
+      (a, partId) => listDirectoryBounded(client, 'c', a, partId, '/', { remaining: 1000 }),
+    ).rootEvidence('a', 'p', 'lab/part');
     expect(evidence).toEqual({ kind: 'unknown', detail: expect.stringContaining(ROOT_LISTING_FAILED) });
   });
 

@@ -97,9 +97,15 @@ afterEach(() => {
 
 const VENV = 'py313-venv';
 
-/** Customer shape: one readable file and a venv whose interpreter is an unreadable link. */
+/**
+ * Customer shape: one readable file and a venv whose interpreter is an
+ * unreadable link, on a part whose root is a proven Container root, so its
+ * absent directories count as empty.
+ */
 function customerTree(): FakeVocareumTree {
   return new FakeVocareumTree()
+    .dir('/resource')
+    .dir('/work')
     .file('/voc/data/a.txt', 'alpha\n')
     .link(`/voc/data/${VENV}/bin/python`);
 }

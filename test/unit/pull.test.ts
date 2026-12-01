@@ -265,17 +265,18 @@ describe('resolvePartPath', () => {
 });
 
 describe('Download Plan', () => {
-  it('preserves labtype-derived architecture when directories are configured', () => {
-    const plan = getDownloadPlan(undefined, 'JupyterLab', ['startercode', 'scripts']);
+  it('keeps configured directories and takes the architecture and source from the part layout', () => {
+    const plan = getDownloadPlan(
+      { source: 'unproven', architecture: 'container', defaultDirectories: ['docs'], reason: 'r' },
+      ['startercode', 'scripts'],
+    );
 
-    expect(plan.directories).toEqual(['startercode', 'scripts']);
-    expect(plan.architecture).toBe('container');
+    expect(plan).toEqual({ directories: ['startercode', 'scripts'], architecture: 'container', layoutSource: 'unproven' });
   });
 
-  it('lets explicit architecture override labtype detection', () => {
-    const plan = getDownloadPlan('elite', 'JupyterLab', ['asnlib']);
+  it("uses the layout's default set when no directories are configured", () => {
+    const plan = getDownloadPlan({ source: 'part', architecture: 'elite', defaultDirectories: ['asnlib', 'lib', 'scripts', 'startercode'] });
 
-    expect(plan.directories).toEqual(['asnlib']);
-    expect(plan.architecture).toBe('elite');
+    expect(plan).toEqual({ directories: ['asnlib', 'lib', 'scripts', 'startercode'], architecture: 'elite', layoutSource: 'part' });
   });
 });

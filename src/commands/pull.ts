@@ -46,8 +46,9 @@ import type {
 import { CommandFailureError, type FailureCategory } from '../utils/command-failure';
 import type { EventSink } from '../core/services/event-sink';
 import type { AssignmentContentDrift } from '../core/services/pull-service';
-import { resolveCourseRootEvidence, type RootEvidence } from '../core/course-architecture';
+import type { RootEvidence } from '../core/course-architecture';
 import { listDirectoryBounded } from '../api/content';
+import { createPartLayoutResolver, type PartLayoutResolver } from '../core/part-layout';
 
 // Re-export helpers that tests/other code may import from pull.ts
 export {
@@ -84,33 +85,33 @@ export interface ContentDriftPromptDeps {
   batch: boolean;
   nonInteractive: boolean;
   events: EventSink;
-  /** Looks up the course root evidence; called only when the prompt is about to be shown for asnlib drift. */
+  /** Looks up the root evidence of the parts with asnlib drift; called only when the prompt is about to be shown for it. */
   lookupRootEvidence: (issue: PullIssueContentDrift) => Promise<RootEvidence>;
   ask?: typeof promptChoice;
 }
 
 /**
- * The drift prompt's course-root lookup. The drift's own part is a part of the
- * destination course, so its root is what the push guard would list; the
- * listing names the drift's own assignment and part IDs.
+ * The drift prompt's root lookup: Elite only if EVERY part with `asnlib` drift
+ * has an Elite root listing, read from the run's per-part map (each part is
+ * listed at most once per run, shared with the drift check). Otherwise the
+ * first part's evidence that is not Elite.
  *
- * @param client - The Vocareum client.
- * @param courseId - The destination course ID (string).
- * @param cache - Per-run evidence cache, shared with nothing else in pull.
+ * @param resolver - The run's part layout resolver.
  */
 export function rootEvidenceLookup(
-  client: VocareumClient,
-  courseId: string,
-  cache: Map<string, RootEvidence>,
+  resolver: PartLayoutResolver,
 ): (issue: PullIssueContentDrift) => Promise<RootEvidence> {
-  return (issue) => resolveCourseRootEvidence(
-    (partId) => listDirectoryBounded(
-      client, courseId, issue.drift.assignmentId, partId, '/', { remaining: ROOT_LISTING_CAP },
-    ),
-    issue.drift.partsDrift[0]?.partId,
-    cache,
-    courseId,
-  );
+  return async (issue) => {
+    const { assignmentId, assignmentPath } = issue.drift;
+    const parts = issue.drift.partsDrift.filter((part) => driftIncludesAsnlib({ ...issue.drift, partsDrift: [part] }));
+    if (parts.length === 0) { return { kind: 'unknown', detail: 'no part has asnlib drift' }; }
+    for (const part of parts) {
+      const label = part.partPath === '.' ? assignmentPath : path.join(assignmentPath, part.partPath);
+      const evidence = await resolver.rootEvidence(assignmentId, part.partId, label);
+      if (evidence.kind !== 'elite') { return evidence; }
+    }
+    return { kind: 'elite' };
+  };
 }
 
 /**
@@ -208,7 +209,8 @@ export function serializePullInspection(inspection: PullInspection): unknown {
       : {}),
     contentDrift: inspection.contentDrift.map((assignment) => ({
       ...assignment,
-      partsDrift: assignment.partsDrift.map(({ remoteFiles, ...part }) => ({
+      // directoryReads carries hashes and layouts for apply's source writes only.
+      partsDrift: assignment.partsDrift.map(({ remoteFiles, directoryReads: _reads, ...part }) => ({
         ...part,
         remoteFileCount: Object.keys(remoteFiles).length,
       })),
@@ -295,7 +297,14 @@ async function pullCommandLocked(ctx: WorkspaceContext, options: PullOptions): P
       events,
     );
 
+    // One resolver per run: inspection, apply and the asnlib prompt share its
+    // root listings, so no part is listed twice.
+    const partLayouts = createPartLayoutResolver((assignmentId, partId) => listDirectoryBounded(
+      client, config.vocareum.course_id, assignmentId, partId, '/', { remaining: ROOT_LISTING_CAP },
+    ));
+
     const pullCtx: PullContext = {
+      partLayouts,
       persistedConfig: config,
       effectiveConfig: config,
       configPath,
@@ -357,7 +366,6 @@ async function pullCommandLocked(ctx: WorkspaceContext, options: PullOptions): P
         return { inspection, pullResult: EMPTY_PULL_RESULT };
       }
 
-      const rootEvidenceCache = new Map<string, RootEvidence>();
       const resolver: PullResolver = {
         async resolveOrphanAction(_issue: PullIssueOrphan): Promise<OrphanAction> {
           if (batch) {
@@ -423,7 +431,7 @@ async function pullCommandLocked(ctx: WorkspaceContext, options: PullOptions): P
             batch,
             nonInteractive,
             events: pullCtx.events,
-            lookupRootEvidence: rootEvidenceLookup(client, config.vocareum.course_id, rootEvidenceCache),
+            lookupRootEvidence: rootEvidenceLookup(partLayouts),
           });
         },
 
