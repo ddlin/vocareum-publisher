@@ -1123,15 +1123,20 @@ every part.
 Older versions could store a hash for a directory they had read through the wrong
 path. Before a push replaces a directory (its first upload chunk clears it), vocgit
 now checks that the directory's stored hash is known to describe what Vocareum holds.
-A hash written by a push of this version, or by a complete pull of the right
-path, is trusted. Every other hash is checked on the first push that would
+A hash written by a push of this version is trusted, and so is one written by a
+pull that read the directory through the part's known layout as a complete zip
+download, with no `exclude_patterns` and no file fetched one by one, and found
+it matching the local copy. Every other hash is checked on the first push that would
 upload the directory, against Vocareum's copy, read as a zip download (this check
 does not depend on `VOCAREUM_PULL_ZIP`). If the copies match, the push
 continues and the directory is trusted from then on. If they do not match, or
 the check cannot run, vocgit refuses that directory (`directory_blocked`, reason
 `layout-unverified`) and the run reports `partial` (exit 6); other directories
 still go. History entries record where each directory's hash came from in
-`content_source`, and the stored hash is the hash of the files actually sent.
+`content_source`. After an upload, the stored hash is the hash of the files
+actually sent; after a push that found nothing to send (an empty directory, or
+only excluded files), it is the hash of the local directory and the source is
+cleared, so the directory is checked again before its next upload.
 
 What to do with a refused directory:
 
@@ -1139,8 +1144,11 @@ What to do with a refused directory:
   version with nothing to compare against: run
   `vocgit pull --content --assignment <name>` and review what it changes
   (interactive, or `--batch` in CI as before). The pull records Vocareum's copy.
-  If that read came from the zip and no `exclude_patterns` are set, the directory
-  is trusted afterwards; otherwise the next push checks it again. If you changed
+  If that read came wholly from the zip (no file fetched one by one), no
+  `exclude_patterns` are set, and the pull changed the directory's stored hash,
+  the directory is trusted afterwards; otherwise the next push checks it again.
+  A pull that finds nothing to change records nothing, so a directory refused
+  only by a limit of the check (below) stays refused: use the last step. If you changed
   files on both sides, copy your local changes aside, pull, put them back, then
   push.
 - **A directory Vocareum does not have** (typically `docs`, `data` or `private`
@@ -1182,6 +1190,11 @@ Known limits of the check:
   push will upload or refuse a directory.
 - A wrong `vocareum.architecture` whose wrong path happens to list successfully
   is believed. Prefer leaving it unset.
+- The layout is proven from the names in the part's workspace root. If a part's
+  root lists one layout while its files live under the other prefix, a
+  directory the API reports as absent is read as empty: pull removes the local
+  copy and a later push can replace Vocareum's copy. No such part has been seen;
+  set `vocareum.architecture` if you find one.
 
 ### Which build am I running?
 

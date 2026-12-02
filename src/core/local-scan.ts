@@ -249,6 +249,7 @@ export async function detectChangedDirectories(
   excludePatterns: string[] = [],
   baseDir: string = '.',
   refused: ReadonlyMap<DirectoryType, BlockedDirectory> = new Map(),
+  knownHashes: ReadonlyMap<DirectoryType, string> = new Map(),
 ): Promise<ChangedDirectoriesResult> {
   // Confinement comes first — including under forceAll, whose returned list
   // the publisher will read and upload.
@@ -268,14 +269,23 @@ export async function detectChangedDirectories(
       .map((dir) => refused.get(dir) as BlockedDirectory),
   ];
   const uploadable = directories.filter(dir => !blockedDirs.some((b) => b.dir === dir));
+  // A hash the layout gate already took is reused, never retaken: the gate
+  // decided whether to verify from those bytes, so a file saved in between
+  // must not turn a skipped verification into an upload.
+  const hashOf = async (dir: DirectoryType, key: string): Promise<string> => {
+    const known = knownHashes.get(dir);
+    if (known !== undefined) { return known; }
+    await assertConfinedToWorkspace(baseDir, key);
+    // Same exclude patterns as the publisher, so the hashes compare.
+    return calculateDirectoryHash(path.resolve(baseDir, key), excludePatterns);
+  };
 
   if (forceAll) {
     // Under forceAll every directory is considered changed.  Still compute
     // hashes so planPush can carry them forward without a second traversal.
     for (const dir of uploadable) {
       const key = path.join(assignmentPath, partPath, dir);
-      await assertConfinedToWorkspace(baseDir, key);
-      hashes[dir] = await calculateDirectoryHash(path.resolve(baseDir, key), excludePatterns);
+      hashes[dir] = await hashOf(dir, key);
     }
     return { changedDirs: uploadable, hashes, blockedDirs };
   }
@@ -285,8 +295,7 @@ export async function detectChangedDirectories(
     // blocked, as both kinds of block are read from history).
     for (const dir of uploadable) {
       const key = path.join(assignmentPath, partPath, dir);
-      await assertConfinedToWorkspace(baseDir, key);
-      hashes[dir] = await calculateDirectoryHash(path.resolve(baseDir, key), excludePatterns);
+      hashes[dir] = await hashOf(dir, key);
     }
     return { changedDirs: uploadable, hashes, blockedDirs };
   }
@@ -295,10 +304,7 @@ export async function detectChangedDirectories(
 
   for (const dir of uploadable) {
     const key = path.join(assignmentPath, partPath, dir);
-    await assertConfinedToWorkspace(baseDir, key);
-
-    // Calculate hash with same exclude patterns as publisher to ensure consistency
-    const currentHash = await calculateDirectoryHash(path.resolve(baseDir, key), excludePatterns);
+    const currentHash = await hashOf(dir, key);
     hashes[dir] = currentHash;
     const previousHash = lastPublishHistory.content_state[key];
 

@@ -294,6 +294,27 @@ describe('verification gate', () => {
     });
   });
 
+  it('a file saved while the gate verifies another directory does not turn an unverified directory into an upload', async () => {
+    await writeFiles('lab1/part1', { 'scripts/.keep-me': '', 'startercode/a.py': '1' });
+    roots.p1 = ELITE;
+    remoteParts([['p1', '0']]);
+    // scripts: untrusted legacy hash equal to the local copy, so the gate skips it.
+    // startercode: untrusted and edited, so the gate verifies it, and the user saves
+    // scripts/run.sh during that check.
+    const state = {
+      [key('part1', 'scripts')]: await localHash('part1', 'scripts'),
+      [key('part1', 'startercode')]: OTHER_HASH,
+    };
+    verify.mockImplementation(async (args: { dir: DirectoryType }) => {
+      if (args.dir === 'startercode') { await writeFiles('lab1/part1', { 'scripts/run.sh': 'echo 1' }); }
+      return { verified: true };
+    });
+    const [action] = await run(makeConfig([{ path: 'part1', partId: 'p1', dirs: ['scripts', 'startercode'] }], history(state)));
+    expect(verify.mock.calls.map((c) => (c[0] as { dir: string }).dir)).toEqual(['startercode']);
+    expect(action.changedDirectories).toEqual(['startercode']);
+    expect(action.dirHashes?.scripts).toBe(state[key('part1', 'scripts')]);
+  });
+
   it('S16: root listing fails, scripts edited → refused layout-unknown, verify not called; unchanged dirs → no block', async () => {
     await writeFiles('lab1/part1', { 'scripts/run.sh': 'echo 1', 'startercode/a.py': '1' });
     roots.p1 = new Error('VOCAREUM-ERROR: heavy traffic');

@@ -20,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reason `layout-unverified`. See "Layout check after upgrading" in the README.
 - **`content_source` in `publish_history`** records where each directory's stored
   hash came from (a push, or a pull read), and decides whether a directory is
-  trusted. The stored hash is now the hash of the files actually sent.
+  trusted. After an upload, the stored hash is now the hash of the files
+  actually sent.
 - **`directory_outside_layout` (warn) diagnostic** on pull, for a configured
   directory that Vocareum reports absent and the part's layout does not have.
 - Envelope `schema_version` is `"1.2"` (the `status` payload is unchanged).

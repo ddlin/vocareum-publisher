@@ -283,6 +283,8 @@ async function gateUntrustedDirectories(args: {
   partId: string;
   /** True when the asnlib guard refuses `asnlib`: its refusal wins, so it is not verified. */
   asnlibRefused: () => Promise<boolean>;
+  /** Filled with every local hash the gate takes, for change detection to reuse. */
+  localHashes: Map<DirectoryType, string>;
 }): Promise<Map<DirectoryType, BlockedDirectory>> {
   const refused = new Map<DirectoryType, BlockedDirectory>();
   const refuse = (dir: DirectoryType, check: NonNullable<BlockedDirectory['check']>, detail: string): void => {
@@ -299,6 +301,7 @@ async function gateUntrustedDirectories(args: {
     if (isTrusted(value, sourceOf(args.history?.content_source, key), args.layout)) { continue; }
     await assertConfinedToWorkspace(args.baseDir, key);
     const local = await calculateDirectoryHash(path.resolve(args.baseDir, key), args.excludePatterns);
+    args.localHashes.set(dir, local);
     if (!args.forceAll && local === value) { continue; }
     if (dir === 'asnlib' && await args.asnlibRefused()) { continue; }
     if (args.layout.source === 'unproven') {
@@ -607,6 +610,7 @@ export async function reconcile(
           // above when it was blank.
           let layout: PartLayout | undefined;
           let refused = new Map<DirectoryType, BlockedDirectory>();
+          const gateHashes = new Map<DirectoryType, string>();
           if (layoutCheck !== undefined) {
             layout = await layoutCheck.resolver.resolve({
               configArchitecture: config.vocareum.architecture,
@@ -629,6 +633,7 @@ export async function reconcile(
               partId: uploadPartId,
               asnlibRefused: async () => guard !== undefined &&
                 (await asnlibRefusal(guard, guardEvidence(), asnlibKey)) !== undefined,
+              localHashes: gateHashes,
             });
           }
 
@@ -641,6 +646,7 @@ export async function reconcile(
             excludePatterns,
             baseDir,
             refused,
+            gateHashes,
           );
           // A refused directory has no hash here: nothing may read it as uploadable.
           const dirHashes = detected.hashes;
