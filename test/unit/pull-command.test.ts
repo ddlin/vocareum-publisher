@@ -23,6 +23,7 @@ const {
   loggerSuccessMock,
   mapAssignmentSettingsMock,
   mapPartSettingsMock,
+  listDirectoryBoundedMock,
 } = vi.hoisted(() => ({
   loadConfigMock: vi.fn(),
   updateConfigMock: vi.fn(),
@@ -37,6 +38,7 @@ const {
   loggerSuccessMock: vi.fn(),
   mapAssignmentSettingsMock: vi.fn(),
   mapPartSettingsMock: vi.fn(),
+  listDirectoryBoundedMock: vi.fn(),
 }));
 
 vi.mock('../../src/core/config', () => ({
@@ -68,6 +70,8 @@ vi.mock('../../src/api/parts', () => ({
 
 vi.mock('../../src/api/content', () => ({
   downloadContent: vi.fn(),
+  // Part root listings behind each part's layout.
+  listDirectoryBounded: listDirectoryBoundedMock,
 }));
 
 vi.mock('../../src/api/throttle', () => ({
@@ -670,7 +674,7 @@ describe('pullCommand --json', () => {
       payload: { payload_schema_version: number; applied: { importsFailed: number; filesNotDownloaded: number } };
       error: unknown;
     };
-    expect(doc.schema_version).toBe('1.1');
+    expect(doc.schema_version).toBe('1.2');
     expect(doc.command).toBe('pull');
     expect(doc.result).toBe('no-op');
     expect(doc.payload.payload_schema_version).toBe(2);
@@ -776,7 +780,7 @@ describe('pullCommand --batch — import that could not download every file', ()
       listPartsMock.mockResolvedValue([{ id: 'p-1', name: 'Part 1', seqnum: '0', deleted: '0' }]);
       getPartMock.mockResolvedValue({ parts: [{ id: 'p-1', name: 'Part 1' }] });
       vi.mocked(downloadContent).mockImplementation(async (...args: unknown[]) => {
-        const opts = args[6] as { failures?: Array<{ path: string; reason: string }> } | undefined;
+        const opts = args[7] as { failures?: Array<{ path: string; reason: string }> } | undefined;
         opts?.failures?.push({ path: 'startercode/py3.10-exercises', reason: 'r' });
         return { 'startercode/README.md': Buffer.from('readme') };
       });
@@ -833,3 +837,50 @@ describe('pullCommand --batch — import that fails outright', () => {
   });
 });
 
+
+describe('pullCommand — layout_unproven once per run', () => {
+  it('one unproven drift part and one unproven imported part → exactly one layout_unproven naming both', async () => {
+    vi.clearAllMocks();
+    const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'voc-pull-unproven-'));
+    try {
+      const config: Config = {
+        version: '1.0',
+        vocareum: { org_id: '1', course_id: 'c1', api_base_url: 'https://api.vocareum.com', excluded_assignments: [] },
+        assignments: [{ assignment_id: 'a-lab1', name: 'lab1', path: 'lab1', create_from_template: false, settings: {},
+          parts: [{ part_id: 'p1', path: 'part1', settings: {} }] }],
+        publish_options: { on_missing_id: 'skip', auto_commit: false, abort_on_error: false, sync_deletes: false, sync_settings: false, exclude_patterns: [] },
+        publish_history: [],
+      };
+      process.env.VOCAREUM_API_KEY = 'token';
+      isCIMock.mockReturnValue(false);
+      loadConfigMock.mockResolvedValue(config);
+      updateConfigMock.mockResolvedValue(undefined);
+      reconcileMock.mockResolvedValue({
+        config, course: { type: 'skip' }, assignments: [],
+        summary: { coursesToUpdate: 0, assignmentsToCreate: 0, assignmentsToUpdate: 0, assignmentsWithDiscoveredIds: 0, assignmentsToSkip: 0, partsToCreate: 0, partsToUpdate: 0, estimatedApiCalls: 0 },
+        orphanedInVocareum: [{ type: 'assignment', id: 'a-2', name: 'Orphan Two', message: 'orphan' }],
+        staleInConfig: [],
+      });
+      getAssignmentMock.mockResolvedValue({ assignments: [{ id: 'a-2', name: 'Orphan Two' }] });
+      mapAssignmentSettingsMock.mockReturnValue({});
+      mapPartSettingsMock.mockReturnValue({});
+      listPartsMock.mockResolvedValue([{ id: 'p-2', name: 'Part 1', seqnum: '0', deleted: '0' }]);
+      getPartMock.mockResolvedValue({ parts: [{ id: 'p-2', name: 'Part 1' }] });
+      vi.mocked(downloadContent).mockResolvedValue({});
+      listDirectoryBoundedMock.mockRejectedValue(new Error('root listing down'));
+
+      await pullCommand({ batch: true, content: true, root: workspace, config: path.join(workspace, 'vocareum.yaml') });
+
+      const unproven = loggerWarnMock.mock.calls.map((c) => String(c[0]))
+        .filter((m) => m.includes('could not confirm the workspace layout'));
+      expect(unproven).toHaveLength(1);
+      expect(unproven[0]).toContain('2 part(s)');
+      expect(unproven[0]).toContain(path.join('lab1', 'part1'));
+      expect(unproven[0]).toContain('orphan-two');
+      // One listing per part for the whole run.
+      expect(listDirectoryBoundedMock.mock.calls.map((c) => c[3]).sort()).toEqual(['p-2', 'p1']);
+    } finally {
+      await fs.rm(workspace, { recursive: true, force: true });
+    }
+  });
+});

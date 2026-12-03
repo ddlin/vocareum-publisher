@@ -30,6 +30,10 @@ vi.mock('../../src/utils/files', async () => ({
   compileExcludedSubtreeMatcher: (
     await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')
   ).compileExcludedSubtreeMatcher,
+  // Real: the stored hash is the hash of the map sent.
+  hashFileMap: (
+    await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')
+  ).hashFileMap,
 }));
 
 // Mock logger to suppress output during tests
@@ -45,7 +49,7 @@ vi.mock('../../src/utils/logger', () => ({
 }));
 
 import { uploadContent, deleteFile, listFiles, probeRemoteDirectory } from '../../src/api/content';
-import { readDirectory, calculateDirectoryHash } from '../../src/utils/files';
+import { readDirectory, calculateDirectoryHash, hashFileMap } from '../../src/utils/files';
 
 const mockUploadContent = vi.mocked(uploadContent);
 const mockDeleteFile = vi.mocked(deleteFile);
@@ -85,11 +89,15 @@ describe('uploadDirectory', () => {
     expect(mockReadDirectory).toHaveBeenCalledWith('lab1/part1/startercode', undefined);
     expect(mockUploadContent).toHaveBeenCalledWith(
       mockClient, 'c1', 'a1', 'p1', 'startercode',
-      { 'main.py': Buffer.from('print("hello")'), 'utils.py': Buffer.from('def util(): pass') }
+      { 'main.py': Buffer.from('print("hello")'), 'utils.py': Buffer.from('def util(): pass') },
+      { layoutSource: undefined },
     );
     expect(result.succeeded).toEqual(['main.py', 'utils.py']);
     expect(result.failed).toEqual([]);
-    expect(result.directoryHash).toBe('abc123hash');
+    expect(result.directoryHash).toBe(hashFileMap({
+      'main.py': Buffer.from('print("hello")'), 'utils.py': Buffer.from('def util(): pass'),
+    }));
+    expect(result.uploaded).toBe(true);
   });
 
   it('should pass exclude patterns to readDirectory', async () => {
@@ -109,7 +117,8 @@ describe('uploadDirectory', () => {
     );
 
     expect(mockReadDirectory).toHaveBeenCalledWith('lab1/part1/scripts', ['*.pyc', '__pycache__/**']);
-    expect(mockCalculateDirectoryHash).toHaveBeenCalledWith('lab1/part1/scripts', ['*.pyc', '__pycache__/**']);
+    // The hash is of the map sent, never a second read of the disk.
+    expect(mockCalculateDirectoryHash).not.toHaveBeenCalled();
   });
 
   it('should skip upload when directory is empty', async () => {
@@ -126,16 +135,19 @@ describe('uploadDirectory', () => {
     expect(mockUploadContent).not.toHaveBeenCalled();
     expect(result.succeeded).toEqual([]);
     expect(result.failed).toEqual([]);
+    // Nothing was sent: the disk's hash, and not an upload.
     expect(result.directoryHash).toBe('abc123hash');
+    expect(result.uploaded).toBe(false);
   });
 
-  it('should calculate directory hash after upload', async () => {
+  it('S50: hashes the map sent, not the disk after the upload', async () => {
     mockReadDirectory.mockResolvedValueOnce({ 'a.txt': Buffer.from('a') });
     mockUploadContent.mockResolvedValueOnce({
       succeeded: ['a.txt'],
       failed: [],
       directoryHash: '',
     });
+    // A disk re-read would see a file edited during the upload.
     mockCalculateDirectoryHash.mockResolvedValueOnce('hash-after-upload');
 
     const result = await uploadDirectory(
@@ -146,7 +158,8 @@ describe('uploadDirectory', () => {
       {}
     );
 
-    expect(result.directoryHash).toBe('hash-after-upload');
+    expect(result.directoryHash).toBe(hashFileMap({ 'a.txt': Buffer.from('a') }));
+    expect(result.uploaded).toBe(true);
   });
 
   it('should propagate failed files from uploadContent', async () => {
@@ -304,6 +317,31 @@ describe('syncDirectory', () => {
     });
   });
 
+  it('S24: the deferred listing and the probe get the intent architecture and layout source', async () => {
+    mockReadDirectory.mockResolvedValueOnce({ 'a.py': Buffer.from('a') }).mockResolvedValueOnce({ 'a.py': Buffer.from('a') });
+    mockUploadContent.mockResolvedValueOnce({ succeeded: ['a.py'], failed: [], directoryHash: '' });
+    mockListFiles.mockResolvedValueOnce([{ path: 'venv', size: 0 }]);
+    mockProbe.mockResolvedValue('directory');
+    await syncDirectory(
+      mockClient, 'c1', 'a1', 'p1', 'lab1/part1/scripts', 'scripts',
+      { syncDeletes: true, userExcludePatterns: ['**/*.pyc'], architecture: 'elite', layoutSource: 'config' },
+    );
+    expect(mockListFiles).toHaveBeenCalledWith(mockClient, 'c1', 'a1', 'p1', 'scripts', 'elite', 'config');
+    expect(mockProbe).toHaveBeenCalledWith(mockClient, 'c1', 'a1', 'p1', 'scripts', 'venv', 'elite', 'config');
+  });
+
+  it('passes the layout source to uploadContent, for the invalid-target text', async () => {
+    mockReadDirectory.mockResolvedValueOnce({ 'a.py': Buffer.from('a') });
+    mockUploadContent.mockResolvedValueOnce({ succeeded: ['a.py'], failed: [], directoryHash: '' });
+    await syncDirectory(
+      mockClient, 'c1', 'a1', 'p1', 'lab1/part1/scripts', 'scripts',
+      { architecture: 'elite', layoutSource: 'part' },
+    );
+    expect(mockUploadContent).toHaveBeenCalledWith(
+      mockClient, 'c1', 'a1', 'p1', 'scripts', { 'a.py': Buffer.from('a') }, { layoutSource: 'part' },
+    );
+  });
+
   it('without patterns the delete set is unchanged', async () => {
     mockReadDirectory.mockResolvedValueOnce({}).mockResolvedValueOnce({});
     mockListFiles.mockResolvedValueOnce([{ path: 'venv', size: 0 }, { path: 'old.txt', size: 1 }]);
@@ -443,7 +481,7 @@ describe('syncDirectory', () => {
     );
 
     expect(result.succeeded).toEqual(['a.py', 'b.py']);
-    expect(result.directoryHash).toBe('sync-hash');
+    expect(result.directoryHash).toBe(hashFileMap({ 'a.py': Buffer.from('a'), 'b.py': Buffer.from('b') }));
   });
 });
 

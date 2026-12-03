@@ -46,8 +46,9 @@ import type {
 import { CommandFailureError, type FailureCategory } from '../utils/command-failure';
 import type { EventSink } from '../core/services/event-sink';
 import type { AssignmentContentDrift } from '../core/services/pull-service';
-import { resolveCourseRootEvidence, type RootEvidence } from '../core/course-architecture';
+import type { RootEvidence } from '../core/course-architecture';
 import { listDirectoryBounded } from '../api/content';
+import { createPartLayoutResolver, emitLayoutUnproven, type PartLayoutResolver } from '../core/part-layout';
 
 // Re-export helpers that tests/other code may import from pull.ts
 export {
@@ -84,33 +85,33 @@ export interface ContentDriftPromptDeps {
   batch: boolean;
   nonInteractive: boolean;
   events: EventSink;
-  /** Looks up the course root evidence; called only when the prompt is about to be shown for asnlib drift. */
+  /** Looks up the root evidence of the parts with asnlib drift; called only when the prompt is about to be shown for it. */
   lookupRootEvidence: (issue: PullIssueContentDrift) => Promise<RootEvidence>;
   ask?: typeof promptChoice;
 }
 
 /**
- * The drift prompt's course-root lookup. The drift's own part is a part of the
- * destination course, so its root is what the push guard would list; the
- * listing names the drift's own assignment and part IDs.
+ * The drift prompt's root lookup: Elite only if EVERY part with `asnlib` drift
+ * has an Elite root listing, read from the run's per-part map (each part is
+ * listed at most once per run, shared with the drift check). Otherwise the
+ * first part's evidence that is not Elite.
  *
- * @param client - The Vocareum client.
- * @param courseId - The destination course ID (string).
- * @param cache - Per-run evidence cache, shared with nothing else in pull.
+ * @param resolver - The run's part layout resolver.
  */
 export function rootEvidenceLookup(
-  client: VocareumClient,
-  courseId: string,
-  cache: Map<string, RootEvidence>,
+  resolver: PartLayoutResolver,
 ): (issue: PullIssueContentDrift) => Promise<RootEvidence> {
-  return (issue) => resolveCourseRootEvidence(
-    (partId) => listDirectoryBounded(
-      client, courseId, issue.drift.assignmentId, partId, '/', { remaining: ROOT_LISTING_CAP },
-    ),
-    issue.drift.partsDrift[0]?.partId,
-    cache,
-    courseId,
-  );
+  return async (issue) => {
+    const { assignmentId, assignmentPath } = issue.drift;
+    const parts = issue.drift.partsDrift.filter((part) => driftIncludesAsnlib({ ...issue.drift, partsDrift: [part] }));
+    if (parts.length === 0) { return { kind: 'unknown', detail: 'no part has asnlib drift' }; }
+    for (const part of parts) {
+      const label = part.partPath === '.' ? assignmentPath : path.join(assignmentPath, part.partPath);
+      const evidence = await resolver.rootEvidence(assignmentId, part.partId, label);
+      if (evidence.kind !== 'elite') { return evidence; }
+    }
+    return { kind: 'elite' };
+  };
 }
 
 /**
@@ -186,6 +187,7 @@ const EMPTY_PULL_RESULT: PullResult = {
   settingsPulled: 0,
   contentPulled: 0,
   filesNotDownloaded: 0,
+  directoriesNotRead: 0,
   importsFailed: 0,
   hashesRefreshed: 0,
 };
@@ -208,7 +210,8 @@ export function serializePullInspection(inspection: PullInspection): unknown {
       : {}),
     contentDrift: inspection.contentDrift.map((assignment) => ({
       ...assignment,
-      partsDrift: assignment.partsDrift.map(({ remoteFiles, ...part }) => ({
+      // directoryReads carries hashes and layouts for apply's source writes only.
+      partsDrift: assignment.partsDrift.map(({ remoteFiles, directoryReads: _reads, ...part }) => ({
         ...part,
         remoteFileCount: Object.keys(remoteFiles).length,
       })),
@@ -295,7 +298,14 @@ async function pullCommandLocked(ctx: WorkspaceContext, options: PullOptions): P
       events,
     );
 
+    // One resolver per run: inspection, apply and the asnlib prompt share its
+    // root listings, so no part is listed twice.
+    const partLayouts = createPartLayoutResolver((assignmentId, partId) => listDirectoryBounded(
+      client, config.vocareum.course_id, assignmentId, partId, '/', { remaining: ROOT_LISTING_CAP },
+    ));
+
     const pullCtx: PullContext = {
+      partLayouts,
       persistedConfig: config,
       effectiveConfig: config,
       configPath,
@@ -318,146 +328,156 @@ async function pullCommandLocked(ctx: WorkspaceContext, options: PullOptions): P
 
     logger.info('Scanning for assignment sync issues...');
 
-    const sessionOutcome = await withSession(configPath, async (session) => {
-      const inspection = await inspectPull(pullCtx, req, reporter);
+    let sessionOutcome: { inspection: PullInspection; pullResult: PullResult };
+    try {
+      sessionOutcome = await withSession(configPath, async (session) => {
+        const inspection = await inspectPull(pullCtx, req, reporter);
 
-      if (!options.content) {
-        logger.info('Content drift not checked. Run `vocgit pull --content` to compare file contents (downloads remote files).');
-      }
-
-      const hasOrphans = inspection.orphans.length > 0;
-      const hasStale = inspection.stale.length > 0;
-      const hasSettingsDrift = inspection.settingsDrift.length > 0;
-      const hasContentDrift = inspection.contentDrift.length > 0;
-      const contentSkipped = inspection.contentDriftIncomplete ?? [];
-      if (contentSkipped.length > 0) {
-        incomplete.push(
-          `content drift check skipped for ${contentSkipped.length} assignment(s): ` +
-          contentSkipped.map(d => `"${d.assignmentName}"`).join(', ')
-        );
-      }
-      const settingsSkipped = inspection.settingsDriftIncomplete ?? [];
-      if (settingsSkipped.length > 0) {
-        incomplete.push(
-          `settings could not be read for ${settingsSkipped.length} assignment(s): ` +
-          settingsSkipped.map(d => `"${d.assignmentName}"`).join(', ')
-        );
-      }
-      const driftSkipped = [...contentSkipped, ...settingsSkipped];
-
-      // A pull whose only work is a hash refresh must still reach apply, or
-      // the next push re-uploads the directory and wipes what it excludes.
-      const hasHashRefresh = (inspection.hashRefresh?.length ?? 0) > 0;
-      if (!hasOrphans && !hasStale && !hasSettingsDrift && !hasContentDrift && !hasHashRefresh) {
-        // A skipped drift check is "unknown", not "clean": this line once
-        // reported a workspace missing 1,374 files as in sync.
-        if (driftSkipped.length === 0) {
-          logger.success('No sync issues found.');
+        if (!options.content) {
+          logger.info('Content drift not checked. Run `vocgit pull --content` to compare file contents (downloads remote files).');
         }
-        return { inspection, pullResult: EMPTY_PULL_RESULT };
-      }
 
-      const rootEvidenceCache = new Map<string, RootEvidence>();
-      const resolver: PullResolver = {
-        async resolveOrphanAction(_issue: PullIssueOrphan): Promise<OrphanAction> {
-          if (batch) {
-            pullCtx.events.emit({ level: 'plain', message: '  Importing (batch mode)' });
-            return 'import';
-          } else if (nonInteractive) {
-            pullCtx.events.emit({ level: 'plain', message: '  Skipped (non-interactive mode)' });
-            return 'skip';
-          } else {
-            const choice = await promptChoice('What would you like to do?', [
-              'Import to local repository',
-              'Exclude (hide from future scans)',
-              'Skip (do nothing)',
-            ]);
-            if (choice === 'Import to local repository') { return 'import'; }
-            if (choice === 'Exclude (hide from future scans)') { return 'exclude'; }
-            return 'skip';
+        const hasOrphans = inspection.orphans.length > 0;
+        const hasStale = inspection.stale.length > 0;
+        const hasSettingsDrift = inspection.settingsDrift.length > 0;
+        const hasContentDrift = inspection.contentDrift.length > 0;
+        const contentSkipped = inspection.contentDriftIncomplete ?? [];
+        if (contentSkipped.length > 0) {
+          incomplete.push(
+            `content drift check skipped for ${contentSkipped.length} assignment(s): ` +
+            contentSkipped.map(d => `"${d.assignmentName}"`).join(', ')
+          );
+        }
+        const settingsSkipped = inspection.settingsDriftIncomplete ?? [];
+        if (settingsSkipped.length > 0) {
+          incomplete.push(
+            `settings could not be read for ${settingsSkipped.length} assignment(s): ` +
+            settingsSkipped.map(d => `"${d.assignmentName}"`).join(', ')
+          );
+        }
+        const driftSkipped = [...contentSkipped, ...settingsSkipped];
+
+        // A pull whose only work is a hash refresh must still reach apply, or
+        // the next push re-uploads the directory and wipes what it excludes.
+        const hasHashRefresh = (inspection.hashRefresh?.length ?? 0) > 0;
+        if (!hasOrphans && !hasStale && !hasSettingsDrift && !hasContentDrift && !hasHashRefresh) {
+          // A skipped drift check is "unknown", not "clean": this line once
+          // reported a workspace missing 1,374 files as in sync.
+          if (driftSkipped.length === 0) {
+            logger.success('No sync issues found.');
           }
-        },
+          return { inspection, pullResult: EMPTY_PULL_RESULT };
+        }
 
-        async resolveStaleAction(_issue: PullIssueStale): Promise<StaleAction> {
-          if (batch) {
-            pullCtx.events.emit({ level: 'plain', message: '  Skipped (batch mode)' });
-            return 'skip';
-          } else if (nonInteractive) {
-            pullCtx.events.emit({ level: 'plain', message: '  Skipped (non-interactive mode)' });
-            return 'skip';
-          } else {
-            const choice = await promptChoice('This assignment was deleted from Vocareum. What would you like to do?', [
-              'Reset ID (allow re-creation from template)',
-              'Remove from config',
-              'Exclude (keep in config but skip during sync)',
-              'Skip (do nothing)',
-            ]);
-            if (choice === 'Reset ID (allow re-creation from template)') { return 'reset'; }
-            if (choice === 'Remove from config') { return 'remove'; }
-            if (choice === 'Exclude (keep in config but skip during sync)') { return 'exclude'; }
-            return 'skip';
-          }
-        },
+        const resolver: PullResolver = {
+          async resolveOrphanAction(_issue: PullIssueOrphan): Promise<OrphanAction> {
+            if (batch) {
+              pullCtx.events.emit({ level: 'plain', message: '  Importing (batch mode)' });
+              return 'import';
+            } else if (nonInteractive) {
+              pullCtx.events.emit({ level: 'plain', message: '  Skipped (non-interactive mode)' });
+              return 'skip';
+            } else {
+              const choice = await promptChoice('What would you like to do?', [
+                'Import to local repository',
+                'Exclude (hide from future scans)',
+                'Skip (do nothing)',
+              ]);
+              if (choice === 'Import to local repository') { return 'import'; }
+              if (choice === 'Exclude (hide from future scans)') { return 'exclude'; }
+              return 'skip';
+            }
+          },
 
-        async resolveSettingsDriftAction(_issue: PullIssueSettingsDrift): Promise<SettingsDriftAction> {
-          if (batch) {
-            pullCtx.events.emit({ level: 'plain', message: '  Pulling settings (batch mode)' });
-            return 'pull';
-          } else if (nonInteractive) {
-            pullCtx.events.emit({ level: 'plain', message: '  Skipped (non-interactive mode)' });
-            return 'skip';
-          } else {
-            const choice = await promptChoice('What would you like to do?', [
-              'Pull settings from Vocareum (update local config)',
-              'Keep local settings (will overwrite Vocareum on next publish)',
-              'Skip (do nothing for now)',
-            ]);
-            if (choice === 'Pull settings from Vocareum (update local config)') { return 'pull'; }
-            if (choice === 'Keep local settings (will overwrite Vocareum on next publish)') { return 'keep'; }
-            return 'skip';
-          }
-        },
+          async resolveStaleAction(_issue: PullIssueStale): Promise<StaleAction> {
+            if (batch) {
+              pullCtx.events.emit({ level: 'plain', message: '  Skipped (batch mode)' });
+              return 'skip';
+            } else if (nonInteractive) {
+              pullCtx.events.emit({ level: 'plain', message: '  Skipped (non-interactive mode)' });
+              return 'skip';
+            } else {
+              const choice = await promptChoice('This assignment was deleted from Vocareum. What would you like to do?', [
+                'Reset ID (allow re-creation from template)',
+                'Remove from config',
+                'Exclude (keep in config but skip during sync)',
+                'Skip (do nothing)',
+              ]);
+              if (choice === 'Reset ID (allow re-creation from template)') { return 'reset'; }
+              if (choice === 'Remove from config') { return 'remove'; }
+              if (choice === 'Exclude (keep in config but skip during sync)') { return 'exclude'; }
+              return 'skip';
+            }
+          },
 
-        async resolveContentDriftAction(issue: PullIssueContentDrift): Promise<ContentDriftAction> {
-          return chooseContentDriftAction(issue, {
-            batch,
-            nonInteractive,
-            events: pullCtx.events,
-            lookupRootEvidence: rootEvidenceLookup(client, config.vocareum.course_id, rootEvidenceCache),
-          });
-        },
+          async resolveSettingsDriftAction(_issue: PullIssueSettingsDrift): Promise<SettingsDriftAction> {
+            if (batch) {
+              pullCtx.events.emit({ level: 'plain', message: '  Pulling settings (batch mode)' });
+              return 'pull';
+            } else if (nonInteractive) {
+              pullCtx.events.emit({ level: 'plain', message: '  Skipped (non-interactive mode)' });
+              return 'skip';
+            } else {
+              const choice = await promptChoice('What would you like to do?', [
+                'Pull settings from Vocareum (update local config)',
+                'Keep local settings (will overwrite Vocareum on next publish)',
+                'Skip (do nothing for now)',
+              ]);
+              if (choice === 'Pull settings from Vocareum (update local config)') { return 'pull'; }
+              if (choice === 'Keep local settings (will overwrite Vocareum on next publish)') { return 'keep'; }
+              return 'skip';
+            }
+          },
 
-        async resolveImportPath(_issue: PullIssueOrphan, suggestedName: string): Promise<string> {
-          return getUniqueDirectoryName(workspaceRoot, (await prompt('Local directory name:', suggestedName)) || suggestedName);
-        },
-      };
+          async resolveContentDriftAction(issue: PullIssueContentDrift): Promise<ContentDriftAction> {
+            return chooseContentDriftAction(issue, {
+              batch,
+              nonInteractive,
+              events: pullCtx.events,
+              lookupRootEvidence: rootEvidenceLookup(partLayouts),
+            });
+          },
 
-      const pullResult = await applyPull(session, pullCtx, req, inspection, resolver, reporter);
+          async resolveImportPath(_issue: PullIssueOrphan, suggestedName: string): Promise<string> {
+            return getUniqueDirectoryName(workspaceRoot, (await prompt('Local directory name:', suggestedName)) || suggestedName);
+          },
+        };
 
-      // Print summary
-      logger.newline();
-      logger.info('Summary:');
-      logger.plain(`  Imported:        ${pullResult.imported}`);
-      logger.plain(`  Settings pulled: ${pullResult.settingsPulled}`);
-      logger.plain(`  Content pulled:  ${pullResult.contentPulled}`);
-      logger.plain(`  Excluded:        ${pullResult.excluded}`);
-      logger.plain(`  Removed:         ${pullResult.removed}`);
-      logger.plain(`  Reset:           ${pullResult.reset}`);
-      logger.plain(`  Skipped:         ${pullResult.skipped}`);
-      if (pullResult.hashesRefreshed > 0) {
-        logger.plain(`  Hashes refreshed: ${pullResult.hashesRefreshed}`);
-      }
-      if (pullResult.importsFailed > 0) {
-        logger.plain(`  Import failed:   ${pullResult.importsFailed}`);
-        incomplete.push(`${pullResult.importsFailed} import(s) failed`);
-      }
-      if (pullResult.filesNotDownloaded > 0) {
-        logger.plain(`  Not downloaded:  ${pullResult.filesNotDownloaded}`);
-        incomplete.push(`${pullResult.filesNotDownloaded} file(s) could not be downloaded`);
-      }
+        const pullResult = await applyPull(session, pullCtx, req, inspection, resolver, reporter);
 
-      return { inspection, pullResult };
-    });
+        // Print summary
+        logger.newline();
+        logger.info('Summary:');
+        logger.plain(`  Imported:        ${pullResult.imported}`);
+        logger.plain(`  Settings pulled: ${pullResult.settingsPulled}`);
+        logger.plain(`  Content pulled:  ${pullResult.contentPulled}`);
+        logger.plain(`  Excluded:        ${pullResult.excluded}`);
+        logger.plain(`  Removed:         ${pullResult.removed}`);
+        logger.plain(`  Reset:           ${pullResult.reset}`);
+        logger.plain(`  Skipped:         ${pullResult.skipped}`);
+        if (pullResult.hashesRefreshed > 0) {
+          logger.plain(`  Hashes refreshed: ${pullResult.hashesRefreshed}`);
+        }
+        if (pullResult.importsFailed > 0) {
+          logger.plain(`  Import failed:   ${pullResult.importsFailed}`);
+          incomplete.push(`${pullResult.importsFailed} import(s) failed`);
+        }
+        if (pullResult.filesNotDownloaded > 0) {
+          logger.plain(`  Not downloaded:  ${pullResult.filesNotDownloaded}`);
+          incomplete.push(`${pullResult.filesNotDownloaded} file(s) could not be downloaded`);
+        }
+        if (pullResult.directoriesNotRead > 0) {
+          logger.plain(`  Not read:        ${pullResult.directoriesNotRead}`);
+          incomplete.push(`${pullResult.directoriesNotRead} directory(ies) Vocareum reports absent were not read`);
+        }
+
+        return { inspection, pullResult };
+      });
+    } finally {
+      // Once per run, after apply: covers the parts inspection and imports
+      // resolved, and every early return (nothing to apply, declined prompts).
+      emitLayoutUnproven(pullCtx.events, partLayouts);
+    }
 
     if (options.json === true) {
       const { inspection, pullResult } = sessionOutcome;

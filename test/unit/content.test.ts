@@ -821,7 +821,7 @@ describe('downloadContent', () => {
     requestMock.mockRejectedValueOnce(new Error('transient download failure'));
 
     await expect(
-      downloadContent(mockClient, 'c1', 'a1', 'p1', undefined, undefined, { strict: true })
+      downloadContent(mockClient, 'c1', 'a1', 'p1', undefined, undefined, undefined, { strict: true })
     ).rejects.toThrow('transient download failure');
   });
 
@@ -851,7 +851,7 @@ describe('downloadContent', () => {
     requestMock.mockResolvedValueOnce({ files: [{ path: 'huge.bin', size: 6 }] });
 
     await expect(
-      downloadContent(mockClient, 'c1', 'a1', 'p1', ['startercode'], undefined, {
+      downloadContent(mockClient, 'c1', 'a1', 'p1', ['startercode'], undefined, undefined, {
         strict: true, limits: { maxFileBytes: 5 },
       })
     ).rejects.toThrow(DownloadLimitError);
@@ -867,7 +867,7 @@ describe('downloadContent', () => {
     mockedAxios.get.mockResolvedValueOnce({ data: Buffer.from('123456') });
 
     await expect(
-      downloadContent(mockClient, 'c1', 'a1', 'p1', ['startercode'], undefined, {
+      downloadContent(mockClient, 'c1', 'a1', 'p1', ['startercode'], undefined, undefined, {
         strict: true, limits: { maxFileBytes: 5 },
       })
     ).rejects.toThrow(DownloadLimitError);
@@ -885,7 +885,7 @@ describe('downloadContent', () => {
     ));
 
     await expect(
-      downloadContent(mockClient, 'c1', 'a1', 'p1', ['startercode'], undefined, {
+      downloadContent(mockClient, 'c1', 'a1', 'p1', ['startercode'], undefined, undefined, {
         strict: true, limits: { maxFileBytes: 5 },
       })
     ).rejects.toThrow(DownloadLimitError);
@@ -905,7 +905,7 @@ describe('downloadContent', () => {
     mockedAxios.get.mockResolvedValueOnce({ data: Buffer.from('1') });
 
     await expect(
-      downloadContent(mockClient, 'c1', 'a1', 'p1', ['startercode'], undefined, {
+      downloadContent(mockClient, 'c1', 'a1', 'p1', ['startercode'], undefined, undefined, {
         strict: true, limits: { maxFiles: 1 },
       })
     ).rejects.toThrow(DownloadLimitError);
@@ -930,7 +930,7 @@ describe('downloadContent', () => {
     mockedAxios.get.mockResolvedValueOnce({ data: Buffer.from('5678') });
 
     await expect(
-      downloadContent(mockClient, 'c1', 'a1', 'p1', ['startercode'], undefined, {
+      downloadContent(mockClient, 'c1', 'a1', 'p1', ['startercode'], undefined, undefined, {
         strict: true, limits: { maxTotalBytes: 5 },
       })
     ).rejects.toThrow(DownloadLimitError);
@@ -1064,7 +1064,7 @@ describe('downloadContent recursive directory handling', () => {
     requestMock.mockResolvedValueOnce({ files: [{ path: 'dbacademy.py', size: 10 }] });
 
     await expect(
-      downloadContent(mockClient, 'c1', 'a1', 'p1', ['scripts'], undefined, {
+      downloadContent(mockClient, 'c1', 'a1', 'p1', ['scripts'], undefined, undefined, {
         strict: true, limits: { maxFiles: 1 },
       })
     ).rejects.toThrow(DownloadLimitError);
@@ -1114,7 +1114,7 @@ describe('downloadContent recursive directory handling', () => {
     }
 
     const failures: Array<{ path: string; reason: string }> = [];
-    const result = await downloadContent(mockClient, 'c1', 'a1', 'p1', ['asnlib'], undefined, { failures });
+    const result = await downloadContent(mockClient, 'c1', 'a1', 'p1', ['asnlib'], undefined, undefined, { failures });
 
     expect(result).toEqual({});
     // Levels 0..MAX_DEPTH are listed and probed (one list + one fetch-as-file

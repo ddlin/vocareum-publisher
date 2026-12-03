@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Per-part API paths.** When `vocareum.architecture` is not set, each part's
+  paths (`/resource/<dir>` or `/voc/<dir>`) come from that part's own workspace
+  root listing, not from its labtype or a course-wide guess. When a part's root
+  cannot be listed, vocgit falls back to the labtype guess and emits
+  `layout_unproven` (warn, once per run, listing the parts and reasons).
+- **Verification before a directory is replaced.** Push checks a directory whose
+  stored hash is untrusted against Vocareum's copy (a zip download, regardless of
+  `VOCAREUM_PULL_ZIP`) before its first upload chunk clears it. On a mismatch, or
+  when the check cannot run, the directory is refused with `directory_blocked`
+  reason `layout-unverified`. See "Layout check after upgrading" in the README.
+- **`content_source` in `publish_history`** records where each directory's stored
+  hash came from (a push, or a pull read), and decides whether a directory is
+  trusted. After an upload, the stored hash is now the hash of the files
+  actually sent.
+- **`directory_outside_layout` (warn) diagnostic** on pull, for a configured
+  directory that Vocareum reports absent and the part's layout does not have.
+- Envelope `schema_version` is `"1.2"` (the `status` payload is unchanged).
+
 ### Fixed
 - **Push can set `cleanup_time` on Vocareum Elite and VM Lab parts.** Whether
   Vocareum stores the field depends on the part's labtype, not the course
@@ -16,6 +35,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Vocareum Standard and Jupyter Elite (measured) and Basic (same environment as
   Standard; not measured), when the part reads it back as 0, and the warning
   names the labtype. Other labtypes are sent. (#10)
+- **A pull no longer treats a directory Vocareum reports as absent as empty**
+  unless the part's layout is proven and the directory belongs to it. Such a
+  directory is unread: no local files are deleted, no hash is stored, and the
+  run reports `partial` (exit 6). Because `vocareum.architecture` proves nothing,
+  with it set every absent directory is unread, so a pull that 1.6 reported as
+  success can now exit 6.
+- **`asnlib/publicdata` is a Vocareum-managed link**, so it no longer counts as a
+  pull failure.
+- A refused `asnlib` that has never been pushed is no longer marked
+  `push-incomplete`. On update it is marked only when vocgit's recorded hash is
+  trusted; when push creates an assignment, any recorded value except
+  `incomplete-pull` is marked, so the new assignment gets `asnlib` on a later
+  push instead of keeping the template's copy.
+- A pull's summary counts directories Vocareum reports absent apart from files
+  (`Not read`), instead of as files that could not be downloaded; `--json`
+  carries it as `applied.directoriesNotRead`.
+
+### Changed
+- A directory that push refuses (including `layout-unverified`) makes the run
+  `partial` (exit 6); other directories still upload.
+
+### Known limits
+- Remote files whose names start with `.` are not visible to vocgit. A local
+  dot-named file in Git that `exclude_patterns` does not exclude makes the
+  verification refuse the directory.
 
 ## [1.6.0] — 2026-11-16
 

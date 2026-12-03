@@ -428,10 +428,44 @@ describe('scanLocalContent', () => {
         forceAll, [], tempDir
       );
       expect(changedDirs).toEqual([]);
-      expect(blockedDirs).toEqual(['startercode']);
+      expect(blockedDirs).toEqual([{ dir: 'startercode', reason: 'incomplete-pull' }]);
       expect(hashes).not.toHaveProperty('startercode');
     });
   }
+
+  // A directory the push planner refused (layout-unverified) is removed
+  // before the forceAll branch, like an incomplete pull, and listed after the
+  // incomplete-pull blocks with its own reason.
+  for (const forceAll of [false, true]) {
+    it(`refused directories are blocked with their reason, after incomplete-pull${forceAll ? ' (--force-all)' : ''}`, async () => {
+      const k = (d: string): string => path.join('lab1', 'part1', d);
+      const refusal = { dir: 'scripts' as const, reason: 'layout-unverified' as const, check: 'mismatch' as const, detail: 'x' };
+      const { changedDirs, blockedDirs, hashes } = await detectChangedDirectories(
+        'lab1', 'part1', ['scripts', 'startercode', 'lib'],
+        {
+          timestamp: '2026-06-01T00:00:00Z', commit_sha: 'abc', published_by: 'test', status: 'success',
+          content_state: { [k('scripts')]: 'f'.repeat(64), [k('startercode')]: INCOMPLETE_PULL_MARKER, [k('lib')]: 'e'.repeat(64) },
+        },
+        forceAll, [], tempDir,
+        new Map([['scripts', refusal]]),
+      );
+      expect(blockedDirs).toEqual([{ dir: 'startercode', reason: 'incomplete-pull' }, refusal]);
+      expect(changedDirs).toEqual(['lib']);
+      expect(hashes).not.toHaveProperty('scripts');
+      expect(hashes).not.toHaveProperty('startercode');
+    });
+  }
+
+  it('incomplete-pull wins over a refusal for the same directory', async () => {
+    const key = path.join('lab1', 'part1', 'scripts');
+    const { blockedDirs } = await detectChangedDirectories(
+      'lab1', 'part1', ['scripts'],
+      { timestamp: 't', commit_sha: 'abc', published_by: 'test', status: 'success', content_state: { [key]: INCOMPLETE_PULL_MARKER } },
+      false, [], tempDir,
+      new Map([['scripts', { dir: 'scripts', reason: 'layout-unverified', check: 'zip', detail: 'y' }]]),
+    );
+    expect(blockedDirs).toEqual([{ dir: 'scripts', reason: 'incomplete-pull' }]);
+  });
 
   it('a real hash (a later complete pull) unblocks the directory', async () => {
     const key = path.join('lab1', 'part1', 'startercode');

@@ -143,7 +143,7 @@ function diffsOf(run: DriftRun): Array<{ filePath: string; status: string }> {
 }
 
 function downloadOptions(call: number): { excludePatterns?: string[]; zip?: unknown } {
-  return mockDownloadContent.mock.calls[call][6] as { excludePatterns?: string[]; zip?: unknown };
+  return mockDownloadContent.mock.calls[call][7] as { excludePatterns?: string[]; zip?: unknown };
 }
 
 async function applyDrift(config: Config, run: DriftRun): Promise<ReturnType<typeof vi.fn>> {

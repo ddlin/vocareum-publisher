@@ -19,7 +19,7 @@ describe('zip diagnostics', () => {
       'quarantined',
     ]);
     expect(ZIP_NOT_USED_REASONS).toHaveLength(20);
-    expect([...DIRECTORY_BLOCKED_REASONS]).toEqual(['incomplete-pull', 'container-asnlib']);
+    expect([...DIRECTORY_BLOCKED_REASONS]).toEqual(['incomplete-pull', 'container-asnlib', 'layout-unverified']);
   });
 
   it('S43: no reason equals a registered diagnostic code', () => {
@@ -32,6 +32,8 @@ describe('zip diagnostics', () => {
   it('declares severities', () => {
     expect(DIAGNOSTIC_SEVERITY.zip_not_used).toBe('warn');
     expect(DIAGNOSTIC_SEVERITY.directory_blocked).toBe('error');
+    expect(DIAGNOSTIC_SEVERITY.layout_unproven).toBe('warn');
+    expect(DIAGNOSTIC_SEVERITY.directory_outside_layout).toBe('warn');
   });
 
   it('collectDiagnostics keeps a zip_not_used event with its data', () => {

@@ -9,7 +9,7 @@ import type { UploadOptions } from '../types/state';
 import type { UploadResult } from '../types/api';
 import { VocareumClient } from '../api/client';
 import { uploadContent, deleteFile, listFiles, probeRemoteDirectory } from '../api/content';
-import { readDirectory as readLocalDirectory, calculateDirectoryHash } from '../utils/files';
+import { readDirectory as readLocalDirectory, calculateDirectoryHash, hashFileMap } from '../utils/files';
 import { screenExcludedDeletes } from './excluded-deletes';
 import { assertConfinedToWorkspace } from './local-scan';
 import { LoggerEventSink } from '../utils/logger-event-sink';
@@ -49,10 +49,13 @@ export async function uploadDirectory(
 
   if (fileKeys.length === 0) {
     events.emit({ level: 'debug', message: `Directory ${localPath} is empty, skipping upload` });
+    // Nothing is sent, so the disk's hash stands in, and this is not an
+    // upload: push records no `push` source for it.
     return {
       succeeded: [],
       failed: [],
       directoryHash: await calculateDirectoryHash(localPath, options.excludePatterns),
+      uploaded: false,
     };
   }
 
@@ -64,11 +67,14 @@ export async function uploadDirectory(
     assignmentId,
     partId,
     directoryType,
-    files
+    files,
+    { layoutSource: options.layoutSource },
   );
 
-  // Calculate hash for the uploaded content
-  result.directoryHash = await calculateDirectoryHash(localPath, options.excludePatterns);
+  // The hash of the map sent, computed as calculateDirectoryHash computes it.
+  // Re-reading the disk would record an edit made during the upload as sent.
+  result.directoryHash = hashFileMap(files);
+  result.uploaded = true;
 
   if (result.failed.length > 0) {
     events.emit({ level: 'error', message: `Failed to upload ${result.failed.length} files` });
@@ -131,6 +137,7 @@ export async function syncDirectory(
               partId,
               directoryType,
               options.architecture,
+              options.layoutSource,
             );
             const localFiles = await readLocalDirectory(localPath, options.excludePatterns);
             const localFileSet = new Set(Object.keys(localFiles));
@@ -141,7 +148,8 @@ export async function syncDirectory(
               remoteFiles.filter((remoteFile) => !localFileSet.has(remoteFile.path)).map((f) => f.path),
               options.userExcludePatterns ?? [],
               (entry) => probeRemoteDirectory(
-                client, courseId, assignmentId, partId, directoryType, entry, options.architecture),
+                client, courseId, assignmentId, partId, directoryType, entry, options.architecture,
+                options.layoutSource),
             );
             for (const kept of screened.keptDirectories) {
               events.emit({

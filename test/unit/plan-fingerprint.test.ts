@@ -95,4 +95,36 @@ describe('semanticFingerprint', () => {
     ];
     expect(semanticFingerprint(a)).toBe(semanticFingerprint(b));
   });
+  it('S24: a changed apiArchitecture gives a different fingerprint', () => {
+    const a: PushIntent = JSON.parse(JSON.stringify(base));
+    a.assignments[0].parts[0].apiArchitecture = 'elite';
+    a.assignments[0].parts[0].layoutSource = 'part';
+    const b: PushIntent = JSON.parse(JSON.stringify(a));
+    b.assignments[0].parts[0].apiArchitecture = 'container';
+    expect(semanticFingerprint(a)).not.toBe(semanticFingerprint(b));
+  });
+  it('S24: a changed layoutSource gives a different fingerprint', () => {
+    const a: PushIntent = JSON.parse(JSON.stringify(base));
+    a.assignments[0].parts[0].apiArchitecture = 'elite';
+    a.assignments[0].parts[0].layoutSource = 'part';
+    const b: PushIntent = JSON.parse(JSON.stringify(a));
+    b.assignments[0].parts[0].layoutSource = 'config';
+    expect(semanticFingerprint(a)).not.toBe(semanticFingerprint(b));
+  });
+  it('S24: a changed block check or detail gives a different fingerprint', () => {
+    const a: PushIntent = JSON.parse(JSON.stringify(base));
+    a.assignments[0].parts[0].blockedDirectories = [
+      { dir: 'scripts', reason: 'layout-unverified', check: 'mismatch', detail: 'differs' },
+    ];
+    const b: PushIntent = JSON.parse(JSON.stringify(a));
+    b.assignments[0].parts[0].blockedDirectories = [
+      { dir: 'scripts', reason: 'layout-unverified', check: 'zip', detail: 'differs' },
+    ];
+    const c: PushIntent = JSON.parse(JSON.stringify(a));
+    c.assignments[0].parts[0].blockedDirectories = [
+      { dir: 'scripts', reason: 'layout-unverified', check: 'mismatch', detail: 'timeout' },
+    ];
+    expect(semanticFingerprint(a)).not.toBe(semanticFingerprint(b));
+    expect(semanticFingerprint(a)).not.toBe(semanticFingerprint(c));
+  });
 });

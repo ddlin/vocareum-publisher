@@ -6,6 +6,7 @@
  */
 
 import type { EventSink } from './event-sink';
+import type { PartLayoutResolver } from '../part-layout';
 import type { Config } from '../../types/config';
 import type { VocareumClient } from '../../api/client';
 import { prompt, promptConfirm, promptChoice } from '../../utils/prompts';
@@ -113,5 +114,9 @@ export interface BaseContext {
 
 export type StatusContext = BaseContext & { runtime: RuntimeFacts };
 export type ValidateContext = BaseContext;
-export type PushContext = BaseContext & { client: VocareumClient };
-export type PullContext = BaseContext & { client: VocareumClient };
+/**
+ * `partLayouts` is optional: commands pass one so a command's phases share its
+ * evidence; a service without one builds its own from `ctx.client`.
+ */
+export type PushContext = BaseContext & { client: VocareumClient; partLayouts?: PartLayoutResolver };
+export type PullContext = BaseContext & { client: VocareumClient; partLayouts?: PartLayoutResolver };

@@ -191,8 +191,10 @@ describe('hash refresh: service', () => {
 
     expect(run.inspection.contentDrift).toEqual([]);
     expect(run.inspection.hashRefresh).toEqual([
-      { assignmentName: 'Asn One', stateKey: KEY, directoryAbs: abs('asn1/data'), hash: withoutVenv },
+      expect.objectContaining({ assignmentName: 'Asn One', stateKey: KEY, directoryAbs: abs('asn1/data'), hash: withoutVenv }),
     ]);
+    // Exclude patterns filtered the read: the refreshed hash gets no source.
+    expect(run.inspection.hashRefresh?.[0].read?.cleanDiskRead).toBe(false);
     expect(storedState(run.update)?.[KEY]).toBe(withoutVenv);
     expect(run.update.mock.calls[0][0].publish_history[0].status).toBe('success');
     expect(run.result.hashesRefreshed).toBe(1);
@@ -523,7 +525,7 @@ describe('hash refresh: command projection', () => {
   it('a run that only refreshed hashes is applied, not a no-op', () => {
     const applied: PullResult = {
       imported: 0, excluded: 0, skipped: 0, removed: 0, reset: 0, settingsPulled: 0, contentPulled: 0,
-      filesNotDownloaded: 0, importsFailed: 0, hashesRefreshed: 1,
+      filesNotDownloaded: 0, directoriesNotRead: 0, importsFailed: 0, hashesRefreshed: 1,
     };
     expect(pullResultToOutcome(applied, { hasFindings: false, failures: 0 }))
       .toEqual({ result: 'applied', category: undefined });

@@ -13,7 +13,7 @@ import { CommandFailureError } from '../utils/command-failure';
 import { collectDiagnostics, type Diagnostic } from './diagnostics';
 import type { CollectingEventSink, ServiceEvent } from './services/event-sink';
 
-export const ENVELOPE_SCHEMA_VERSION = '1.1';
+export const ENVELOPE_SCHEMA_VERSION = '1.2';
 
 export type CommandName = 'pull' | 'push' | 'status' | 'validate' | 'fix';
 

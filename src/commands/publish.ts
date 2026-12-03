@@ -8,6 +8,8 @@ import { loadConfig } from '../core/config';
 import { resolveWorkspaceContext, type WorkspaceContext } from '../core/workspace';
 import * as path from 'path';
 import { VocareumClient } from '../api/client';
+import { createPartLayoutResolver } from '../core/part-layout';
+import { listDirectoryBounded } from '../api/content';
 import { resolveAuthProvider } from '../api/auth/cli-auth-options';
 import { resolveThrottle } from '../api/throttle';
 import { logger } from '../utils/logger';
@@ -233,6 +235,10 @@ async function publishCommandLocked(
       events,
       prompter: nonInteractive ? new NonInteractivePrompter() : new InteractivePrompter(),
       client,
+      // One per run: planning and execution share each part's root listing.
+      partLayouts: createPartLayoutResolver((assignmentId, partId) => listDirectoryBounded(
+        client, config.vocareum.course_id, assignmentId, partId, '/', { remaining: 1000 },
+      )),
     };
 
     logger.info(`Starting push for course ${config.vocareum.course_id}...`);
@@ -265,6 +271,7 @@ async function publishCommandLocked(
               skipped: [],
               failed: [],
               contentState: { ...(config.publish_history?.[0]?.content_state) },
+              contentSource: { ...(config.publish_history?.[0]?.content_source) },
               summary: 'Cancelled by user',
             },
           };

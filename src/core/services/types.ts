@@ -2,6 +2,7 @@ import type { Config, PublishHistory } from '../../types/config';
 import type { ReconciliationPlan, BlockedDirectory } from '../../types/state';
 import type { RubricSyncPlan } from '../../types/api';
 import type { PullZipSettings } from '../../utils/zip-switches';
+import type { LayoutSource } from '../provenance';
 
 // Per-invocation options (NOT in the context — the context is the durable
 // environment; the request is what this call does). Mirror today's options.
@@ -45,10 +46,17 @@ export interface PartIntent {
    *  points; included in the fingerprint so a newly-failing/newly-recovering read
    *  shifts it. */
   rubricReadFailed?: string;
-  /** Directories push refuses, with the reason (`incomplete-pull` or
-   *  `container-asnlib`). executePush reports each as failed; included in the
-   *  fingerprint (AGENTS.md #15), reason and all. */
+  /** Directories push refuses, with the reason (`incomplete-pull`,
+   *  `container-asnlib` or `layout-unverified`, with its check and detail).
+   *  executePush reports and refuses each; included in the fingerprint
+   *  (AGENTS.md #15), reason and all. */
   blockedDirectories?: BlockedDirectory[];
+  /** The API path family every read and upload of this part uses. Execution
+   *  never resolves it again (spec "Push"). */
+  apiArchitecture: 'elite' | 'container';
+  /** How `apiArchitecture` was established: the configured value, the part's
+   *  own root listing, or the labtype guess. */
+  layoutSource: LayoutSource;
 }
 export interface AssignmentIntent {
   path: string;

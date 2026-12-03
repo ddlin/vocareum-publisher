@@ -225,24 +225,11 @@ export async function calculateDirectoryHash(
   excludePatterns: string[] = []
 ): Promise<string> {
   const filePaths = await listDirectoryFiles(dirPath, excludePatterns);
-
-  // Sort files by path for consistent hashing
-  const sortedPaths = filePaths.sort();
-
-  if (sortedPaths.length === 0) {
-    // Empty directory
-    return crypto.createHash('sha256').update('empty').digest('hex');
+  const entries: Array<[string, string]> = [];
+  for (const filePath of filePaths) {
+    entries.push([filePath, await hashFile(path.join(dirPath, filePath))]);
   }
-
-  // Calculate hash for each file
-  const fileHashes: string[] = [];
-  for (const filePath of sortedPaths) {
-    const fileHash = await hashFile(path.join(dirPath, filePath));
-    fileHashes.push(`${filePath}:${fileHash}`);
-  }
-
-  // Hash the concatenated file hashes
-  return crypto.createHash('sha256').update(fileHashes.join(':')).digest('hex');
+  return combineFileHashes(entries);
 }
 
 async function listDirectoryFiles(
@@ -272,6 +259,11 @@ async function listDirectoryFiles(
   return result;
 }
 
+/** SHA-256 hex of a file's bytes; the one per-file digest both hash paths use. */
+function hashBytes(bytes: Buffer | string): string {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
 async function hashFile(filePath: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -280,6 +272,35 @@ async function hashFile(filePath: string): Promise<string> {
     stream.on('error', reject);
     stream.on('end', () => resolve(hash.digest('hex')));
   });
+}
+
+/**
+ * Combine per-file hashes into a directory hash. Shared by the disk and
+ * in-memory paths so they cannot diverge.
+ *
+ * @param entries - `[relativePath, fileHash]` pairs in any order
+ */
+function combineFileHashes(entries: Array<[string, string]>): string {
+  if (entries.length === 0) {
+    return crypto.createHash('sha256').update('empty').digest('hex');
+  }
+  const parts = [...entries]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([relativePath, fileHash]) => `${relativePath}:${fileHash}`);
+  return crypto.createHash('sha256').update(parts.join(':')).digest('hex');
+}
+
+/**
+ * Hash an in-memory directory exactly as {@link calculateDirectoryHash} hashes
+ * it on disk, so a hash of the file map a push sent equals a later disk hash.
+ *
+ * @param files - Directory-relative path to bytes; keys may use `/`
+ * @returns SHA256 hash string
+ */
+export function hashFileMap(files: Record<string, Buffer | string>): string {
+  return combineFileHashes(
+    Object.entries(files).map(([key, bytes]): [string, string] => [key.split('/').join(path.sep), hashBytes(bytes)])
+  );
 }
 
 /**

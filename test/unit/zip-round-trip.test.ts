@@ -124,12 +124,16 @@ class World {
   readonly inst: Installed;
   readonly puts: Put[] = [];
   parts: RemotePart[] = [{ id: PART, name: 'Part 1' }];
+  /** Answers every part root listing (`dir=/`) instead of the tree; absent: the tree's own root. */
+  rootListing: unknown = undefined;
   private readonly rawPuts: { partId: string; body: PartPutBody }[] = [];
 
   constructor(tree: FakeVocareumTree) {
     this.tree = tree;
-    // The Container root signature, so a push that plans asnlib meets the real guard.
-    tree.dir('/work');
+    // The Container root signature {resource, voc, work}: the part's layout is
+    // proven, so its absent directories count as empty, and a push that plans
+    // asnlib meets the real guard.
+    tree.dir('/resource').dir('/work');
     this.inst = install(tree);
     const ax = (this.inst.client as unknown as { axios: { defaults: Record<string, unknown> } }).axios;
     ax.defaults.adapter = this.adapter;
@@ -164,7 +168,11 @@ class World {
     const course = `/courses/${COURSE}`;
     const asn = `${course}/assignments/${ASSIGNMENT}`;
     const part = (p: RemotePart): unknown => ({ id: p.id, name: p.name, seqnum: String(this.parts.indexOf(p)), deleted: '0' });
-    if (url.endsWith('/files')) { return this.tree.adapter(config); }
+    if (url.endsWith('/files')) {
+      const params = (config.params ?? {}) as Record<string, unknown>;
+      if (this.rootListing !== undefined && params.dir === '/' && params.list === true) { return ok(this.rootListing); }
+      return this.tree.adapter(config);
+    }
     if ((config.method ?? 'get').toLowerCase() === 'put') {
       const m = /\/parts\/([^/]+)$/.exec(url);
       const body = (typeof config.data === 'string' ? JSON.parse(config.data) : config.data) as PartPutBody;
@@ -282,17 +290,38 @@ const zipNotUsed = (events: ServiceEvent[]): unknown[] =>
   events.filter((e) => e.code === 'zip_not_used').map((e) => e.data);
 const history = (config: Config): PublishHistory | undefined => config.publish_history?.[0];
 const state = (config: Config): Record<string, string> => history(config)?.content_state ?? {};
+const sources = (config: Config): Record<string, string> => history(config)?.content_source ?? {};
 const diffs = (run: PullRun): { filePath: string; status: string }[] =>
   run.inspection.contentDrift.flatMap((a) => a.partsDrift.flatMap((p) => p.fileDiffs))
     .map((d) => ({ filePath: d.filePath, status: d.status }))
     .sort((a, b) => a.filePath.localeCompare(b.filePath));
 
-/** A tree with only `startercode` and `docs` present; every other directory is missing remotely. */
+/**
+ * A tree with only `startercode` and `docs` present; every other directory is
+ * missing remotely. Its part root is a proven Container root (the World adds
+ * `/resource` and `/work`), so the import reads the Container set, in its
+ * order: docs, scripts, startercode, private, data; the missing ones are empty.
+ */
 function labTree(): FakeVocareumTree {
   return new FakeVocareumTree()
     .file('/voc/startercode/main.py', 'print(1)\n')
     .file('/voc/startercode/util/helpers.py', 'def h(): pass\n')
     .file('/voc/docs/README.md', '# Lab\n');
+}
+
+/**
+ * The 1.6 union directory set on a part whose layout is unproven (its root
+ * lists only `voc` and `work`): every union directory exists (empty where the
+ * tree has none), so none is absent and unread, and the import reads the 1.6
+ * default set, `lib` and `asnlib` included. For tests of Container `asnlib`
+ * aliases and `lib/publicdata`, which no proven Container layout imports.
+ * Such a pull writes no `content_source`.
+ */
+async function unprovenUnionWorld(tree: FakeVocareumTree): Promise<World> {
+  const w = await world(tree.dir('/voc/startercode').dir('/voc/scripts').dir('/voc/docs').dir('/voc/data')
+    .dir('/voc/private').dir('/resource/lib').dir('/resource/asnlib'));
+  w.rootListing = { files: ['voc', 'work'] };
+  return w;
 }
 
 let worlds: World[] = [];
@@ -314,8 +343,8 @@ afterEach(async () => {
 });
 
 /** A world whose assignment was imported through the zip path, with nothing rejected. */
-async function imported(tree: FakeVocareumTree = labTree()): Promise<World> {
-  const w = await world(tree);
+async function imported(tree: FakeVocareumTree = labTree(), make: (t: FakeVocareumTree) => Promise<World> = world): Promise<World> {
+  const w = await make(tree);
   const run = await w.import(w.zip());
   expect(run.result.imported).toBe(1);
   expect(zipNotUsed(run.events)).toEqual([]);
@@ -323,11 +352,12 @@ async function imported(tree: FakeVocareumTree = labTree()): Promise<World> {
 }
 
 /**
- * The directories after `startercode` in an imported part, in pull order. A
- * quarantined part reports every later directory, missing ones included:
- * quarantine is checked before step 1, so their absence is never learned.
+ * The directories after `startercode` in an imported part, in pull order (the
+ * Container set: docs, scripts, startercode, private, data). A quarantined
+ * part reports every later directory, missing ones included: quarantine is
+ * checked before step 1, so their absence is never learned.
  */
-const LATER_DIRS = ['scripts', 'docs', 'data', 'private', 'lib', 'asnlib'];
+const LATER_DIRS = ['private', 'data'];
 const quarantinedAfter = (first: Record<string, unknown>): unknown[] => [
   { part_id: PART, directory: 'startercode', quarantined: true, ...first },
   ...LATER_DIRS.map((directory) => ({ part_id: PART, directory, reason: 'quarantined', quarantined: false })),
@@ -389,7 +419,10 @@ describe('S30 round-trip matrix: added, removed, changed, unchanged via zip', ()
   });
 
   it('removed: directory emptied between step 1 and the start — deadline, quarantined, the walk sees it empty', async () => {
-    const w = await imported();
+    // No docs: startercode is the first directory a zip job reads.
+    const w = await imported(new FakeVocareumTree()
+      .file('/voc/startercode/main.py', 'print(1)\n')
+      .file('/voc/startercode/util/helpers.py', 'def h(): pass\n'));
     w.tree.intercept = (kind, p) => {
       if (kind === 'start' && p === '/voc/startercode') {
         w.tree.remove('/voc/startercode/main.py').remove('/voc/startercode/util');
@@ -418,7 +451,17 @@ describe('S30 round-trip matrix: added, removed, changed, unchanged via zip', ()
   });
 
   it('removed: asnlib dropped from the part directory set — pull and push stop touching it', async () => {
-    const w = await imported(labTree().file('/resource/asnlib/grader.py', 'g\n'));
+    // A proven Container layout imports no asnlib: the part lists it explicitly,
+    // and the first pull brings it (and writes each directory's source).
+    const w = await world(labTree().file('/resource/asnlib/grader.py', 'g\n'));
+    await w.init([{
+      assignment_id: ASSIGNMENT, name: 'Lab One', path: LAB, create_from_template: false,
+      parts: [{ part_id: PART, path: '.', directories: ['startercode', 'docs', 'asnlib'] }],
+    }]);
+    const first = await w.drift(w.zip());
+    expect(sources(first.config)).toEqual({
+      [KEY('startercode')]: 'container', [KEY('docs')]: 'container', [KEY('asnlib')]: 'container',
+    });
     expect(await w.read('asnlib/grader.py')).toBe('g\n');
     await w.editConfig((c) => {
       const part = c.assignments[0].parts[0];
@@ -513,7 +556,7 @@ describe('S30 round-trip matrix: incomplete', () => {
 
 describe('S30 round-trip matrix: managed link', () => {
   it('lib/publicdata: a managed link — never a failure on import, never a deletion on drift', async () => {
-    const w = await imported(labTree().file('/resource/lib/util.py', 'x = 1\n').link('/resource/lib/publicdata'));
+    const w = await imported(labTree().file('/resource/lib/util.py', 'x = 1\n').link('/resource/lib/publicdata'), unprovenUnionWorld);
     const cfg = await loadConfig(w.configPath);
     expect(history(cfg)?.status).toBe('success');
     expect(state(cfg)[KEY('lib')]).toBe(await w.hash('lib'));
@@ -527,7 +570,11 @@ describe('S30 round-trip matrix: managed link', () => {
   });
 });
 
-/** A Container `asnlib` with an alias directory: listable and zipped, refused file by file. */
+/**
+ * A Container `asnlib` with an alias directory: listable and zipped, refused
+ * file by file. Read through {@link unprovenUnionWorld}: no proven Container
+ * layout imports `asnlib`.
+ */
 function aliasTree(): FakeVocareumTree {
   return labTree()
     .file('/resource/asnlib/grader.py', 'grade()\n')
@@ -538,7 +585,7 @@ function aliasTree(): FakeVocareumTree {
 
 describe('S30 round-trip matrix: directory aliases', () => {
   it('alias, added: asnlib pulled with an alias — alias files kept, no marker', async () => {
-    const w = await imported(aliasTree());
+    const w = await imported(aliasTree(), unprovenUnionWorld);
     const cfg = await loadConfig(w.configPath);
     expect(await w.read('asnlib/public/docs/guide.md')).toBe('guide\n');
     expect(state(cfg)[KEY('asnlib')]).toBe(await w.hash('asnlib'));
@@ -546,7 +593,7 @@ describe('S30 round-trip matrix: directory aliases', () => {
   });
 
   it('alias, removed: remote alias content deleted — drift reports deleted under asnlib/public/docs', async () => {
-    const w = await imported(aliasTree());
+    const w = await imported(aliasTree(), unprovenUnionWorld);
     w.tree.remove('/resource/asnlib/public/docs/guide.md');
     const run = await w.drift(w.zip());
     expect(zipNotUsed(run.events)).toEqual([]);
@@ -556,7 +603,7 @@ describe('S30 round-trip matrix: directory aliases', () => {
   });
 
   it('alias, local-only file: local asnlib/notes.txt absent remotely — drift reports deleted; apply removes it', async () => {
-    const w = await imported(aliasTree());
+    const w = await imported(aliasTree(), unprovenUnionWorld);
     await w.write('asnlib/notes.txt', 'mine\n');
     const run = await w.drift(w.zip());
     expect(diffs(run)).toEqual([{ filePath: 'asnlib/notes.txt', status: 'deleted' }]);
@@ -575,7 +622,7 @@ describe('S30 round-trip matrix: zip turned off after a zip pull', () => {
   });
 
   it('Container asnlib with aliases, strict: the walk cannot read the alias — drift skips the assignment, nothing deleted', async () => {
-    const w = await imported(aliasTree());
+    const w = await imported(aliasTree(), unprovenUnionWorld);
     const run = await w.drift(w.zipFromEnv({ VOCAREUM_PULL_ZIP: 'off' }));
     expect(run.inspection.contentDrift).toEqual([]);
     expect(run.inspection.contentDriftIncomplete?.map((s) => s.assignmentName)).toEqual(['Lab One']);
@@ -583,7 +630,7 @@ describe('S30 round-trip matrix: zip turned off after a zip pull', () => {
   });
 
   it('Container asnlib with aliases, non-strict: the INCOMPLETE marker comes back; push refuses asnlib with incomplete-pull', async () => {
-    const w = await world(aliasTree());
+    const w = await unprovenUnionWorld(aliasTree());
     const run = await w.import(w.zipFromEnv({ VOCAREUM_PULL_ZIP: 'off' }));
     expect(w.tree.requests('start')).toEqual([]);
     expect(state(run.config)[KEY('asnlib')]).toBe(INCOMPLETE_PULL_MARKER);
@@ -595,7 +642,7 @@ describe('S30 round-trip matrix: zip turned off after a zip pull', () => {
   });
 
   it('alias removed with zip off, alias still holds files: strict throws, no deletion reported', async () => {
-    const w = await imported(aliasTree());
+    const w = await imported(aliasTree(), unprovenUnionWorld);
     w.tree.remove('/resource/asnlib/public/docs/guide.md');
     const run = await w.drift(w.zipFromEnv({ VOCAREUM_PULL_ZIP: 'off' }));
     expect(run.inspection.contentDrift).toEqual([]);
@@ -604,7 +651,7 @@ describe('S30 round-trip matrix: zip turned off after a zip pull', () => {
   });
 
   it('alias removed with zip off, alias now empty: it lists [], drift reports the local alias files deleted', async () => {
-    const w = await imported(aliasTree());
+    const w = await imported(aliasTree(), unprovenUnionWorld);
     w.tree.remove('/resource/asnlib/public/docs/guide.md').remove('/resource/asnlib/public/docs/extra.md');
     const run = await w.drift(w.zipFromEnv({ VOCAREUM_PULL_ZIP: 'off' }));
     expect(run.inspection.contentDriftIncomplete).toEqual([]);
@@ -786,7 +833,8 @@ describe('S30 round-trip matrix: settle check and identical zips (service level)
     // The older object's bytes were never taken: the walk saw the new main.py.
     expect(diffs(run)).toEqual([{ filePath: 'startercode/main.py', status: 'modified' }]);
     expect(await w.read('startercode/main.py')).toBe('print(2)\n');
-    expect(w.tree.requests('start')).toHaveLength(2 + 1);
+    // Import: docs and startercode. Drift: docs, then startercode (rejected).
+    expect(w.tree.requests('start')).toHaveLength(2 + 2);
 
     // On disk equals the walk's view.
     w.tree.intercept = () => undefined;
@@ -807,7 +855,7 @@ describe('S30 round-trip matrix: settle check and identical zips (service level)
     const run = await w.drift(w.zip());
     expect(zipNotUsed(run.events)).toEqual([
       { part_id: PART, directory: 'docs', reason: 'object_settle_changed', quarantined: true },
-      ...['data', 'private', 'lib', 'asnlib'].map((directory) => ({ part_id: PART, directory, reason: 'quarantined', quarantined: false })),
+      ...['scripts', 'startercode', 'private', 'data'].map((directory) => ({ part_id: PART, directory, reason: 'quarantined', quarantined: false })),
     ]);
     expect(diffs(run)).toEqual([{ filePath: 'docs/README.md', status: 'modified' }]);
     expect(await w.read('docs/README.md')).toBe('# Lab v2\n');
@@ -823,13 +871,13 @@ describe('S30 round-trip matrix: settle check and identical zips (service level)
     const w = await world(identical());
     const run = await w.import(w.zip());
     expect(zipNotUsed(run.events)).toEqual([
-      { part_id: PART, directory: 'docs', reason: 'object_stale', quarantined: true },
-      ...['data', 'private', 'lib', 'asnlib'].map((directory) => ({ part_id: PART, directory, reason: 'quarantined', quarantined: false })),
+      { part_id: PART, directory: 'startercode', reason: 'object_stale', quarantined: true },
+      ...LATER_DIRS.map((directory) => ({ part_id: PART, directory, reason: 'quarantined', quarantined: false })),
     ]);
-    // Pin, then 5 retries: six ranged GETs for docs, after startercode's pin and settle.
+    // Pin, then 5 retries: six ranged GETs for startercode, after docs' pin and settle.
     expect(w.tree.requests('s3-range').length).toBe(2 + 6);
-    // Only docs is walked (the walk tries `sub` as a file first, as always).
-    expect(w.tree.requests('fetch').map((e) => e.path).sort()).toEqual(['docs/README.md', 'docs/sub', 'docs/sub/a.txt']);
+    // Only startercode is walked (the walk tries `sub` as a file first, as always).
+    expect(w.tree.requests('fetch').map((e) => e.path).sort()).toEqual(['startercode/README.md', 'startercode/sub', 'startercode/sub/a.txt']);
     expect(history(run.config)?.status).toBe('success');
 
     const walked = await world(identical());
@@ -838,13 +886,16 @@ describe('S30 round-trip matrix: settle check and identical zips (service level)
       expect(await w.hash(dir)).toBe(await walked.hash(dir));
       expect(state(run.config)[KEY(dir)]).toBe(state(walkRun.config)[KEY(dir)]);
     }
-    expect(await w.read('docs/sub/a.txt')).toBe('a\n');
+    expect(await w.read('startercode/sub/a.txt')).toBe('a\n');
   });
 });
 
 describe('S30 round-trip matrix: push round trip', () => {
   it('import via zip, edit one startercode file, push: the reset upload holds exactly the imported files plus the edit', async () => {
     const w = await imported();
+    // The import read every directory from the zip under a proven Container
+    // layout, so push trusts the stored hashes without verifying them.
+    expect(sources(await loadConfig(w.configPath))[KEY('startercode')]).toBe('container');
     await w.write('startercode/main.py', 'print("edited")\n');
     const run = await w.push();
     expect(blocked(run.events)).toEqual([]);
@@ -866,9 +917,9 @@ describe('S30 round-trip matrix: quarantine (service level)', () => {
     w.tree.intercept = (kind, p, n) => (kind === 'start' && p === '/voc/startercode' && n === 1 ? new Error('start refused') : undefined);
     const run = await w.import(w.zip());
     expect(zipNotUsed(run.events)).toEqual(quarantinedAfter({ reason: 'start_failed' }));
-    // Part 1: one start (refused). Part 2: both directories through the zip.
+    // Part 1: docs through the zip, then startercode's start (refused). Part 2: both through the zip.
     expect(w.tree.requests('start', '/voc/startercode')).toHaveLength(2);
-    expect(w.tree.requests('start', '/voc/docs')).toHaveLength(1);
+    expect(w.tree.requests('start', '/voc/docs')).toHaveLength(2);
     for (const partDir of ['part-1', 'part-2']) {
       expect(await w.read(`${partDir}/startercode/util/helpers.py`)).toBe('def h(): pass\n');
       expect(await w.read(`${partDir}/docs/README.md`)).toBe('# Lab\n');
@@ -883,7 +934,8 @@ describe('S30 round-trip matrix: quarantine (service level)', () => {
     };
     const run = await w.import(w.zip());
     expect(zipNotUsed(run.events)).toEqual(quarantinedAfter({ reason: 'name_mismatch' }));
-    expect(w.tree.requests('start')).toHaveLength(1);
+    // docs, then startercode (rejected); nothing after it starts a job.
+    expect(w.tree.requests('start')).toHaveLength(2);
     expect(await w.exists('startercode/main.py')).toBe(false);
     expect(await w.read('startercode/util/helpers.py')).toBe('def h(): pass\n');
     expect(history(run.config)?.status).toBe('success');

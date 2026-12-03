@@ -62,12 +62,14 @@ const { mockCalculateDirectoryHash, mockReadDirectory } = vi.hoisted(() => ({
   mockReadDirectory: vi.fn(),
 }));
 
-vi.mock('../../src/utils/files', () => ({
+vi.mock('../../src/utils/files', async () => ({
   pathExists: vi.fn().mockResolvedValue(true),
   readFile: vi.fn().mockResolvedValue('content'),
   ensureDirectory: vi.fn().mockResolvedValue(undefined),
   readDirectory: mockReadDirectory,
   calculateDirectoryHash: mockCalculateDirectoryHash,
+  // Real: the uploader hashes the file map it sent.
+  hashFileMap: (await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')).hashFileMap,
 }));
 
 // ── git mock ──────────────────────────────────────────────────────────────────
@@ -123,7 +125,8 @@ import type { Config } from '../../src/types/config';
 const ASSIGNMENT_ID = 'asn-golden-1';
 const PART_ID = 'part-golden-1';
 const COURSE_ID = 'course-golden-1';
-const STALE_DIR_HASH = 'aaaa1111';
+// A real-shaped hash with source `push`: trusted, so the layout check does not verify it.
+const STALE_DIR_HASH = 'a'.repeat(64);
 const NEW_DIR_HASH = 'bbbb2222';
 
 const mockConfig: Config = {
@@ -164,6 +167,9 @@ const mockConfig: Config = {
       status: 'success',
       content_state: {
         'assignment1/part1/startercode': STALE_DIR_HASH,
+      },
+      content_source: {
+        'assignment1/part1/startercode': 'push',
       },
     },
   ],
@@ -252,6 +258,9 @@ describe('golden: push', () => {
     recorder.enqueue(getPartResponse);
     // 6. GET rubrics (reconciler — part has a `rubrics` key)
     recorder.enqueue(rubricsListResponse);
+    // Part root listing (push planning resolves each part's layout): Container.
+    recorder.enqueue(['resource/', 'voc/', 'work/']);
+    recorder.enqueue([]);
     // 7. POST rubrics (execute — creates "Criterion B")
     recorder.enqueue(rubricsPostResponse);
     // 8. PUT rubrics (execute — updates "Criterion A")
@@ -280,6 +289,9 @@ describe('golden: push', () => {
     // GET rubrics — reconciliation runs (and is displayed) before the confirm
     // prompt, so this happens even though the user is about to decline.
     recorder.enqueue(rubricsListResponse);
+    // Part root listing (push planning resolves each part's layout): Container.
+    recorder.enqueue(['resource/', 'voc/', 'work/']);
+    recorder.enqueue([]);
 
     await publishCommand({ ...CMD_OPTS });
 
@@ -299,6 +311,9 @@ describe('golden: push', () => {
     // GET/POST/PUT rubrics — rubric writes happen before content upload and succeed
     // independently of the content PUT failure enqueued below.
     recorder.enqueue(rubricsListResponse);
+    // Part root listing (push planning resolves each part's layout): Container.
+    recorder.enqueue(['resource/', 'voc/', 'work/']);
+    recorder.enqueue([]);
     recorder.enqueue(rubricsPostResponse);
     recorder.enqueue(rubricsPutResponse);
     // Enqueue the failure response for the PUT call (triggers APIError in uploadContent)

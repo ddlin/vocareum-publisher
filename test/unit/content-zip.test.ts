@@ -67,7 +67,7 @@ async function pull(tree: FakeVocareumTree, dirs: string[], o: PullOptions = {})
       : { enabled: true, timeoutMs: o.timeoutMs ?? 600_000, now: () => performance.now(), http: inst.http };
   const p = downloadContent(
     inst.client, COURSE, ASSIGNMENT, PART, dirs as DirectoryType[], tree.opts.architecture,
-    { strict: o.strict, limits: o.limits, failures: o.strict === true ? undefined : failures, managedLinks, zip },
+    undefined, { strict: o.strict, limits: o.limits, failures: o.strict === true ? undefined : failures, managedLinks, zip },
   );
   let files: FileMap | undefined;
   let error: unknown;

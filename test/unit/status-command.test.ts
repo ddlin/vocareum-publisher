@@ -85,7 +85,7 @@ describe('statusCommand --json', () => {
       command: string;
       payload: Record<string, unknown>;
     };
-    expect(doc.schema_version).toBe('1.1');
+    expect(doc.schema_version).toBe('1.2');
     expect(doc.command).toBe('status');
     expect(doc.payload.payload_schema_version).toBe(2);
     expect(doc.payload.course).toEqual({ org_id: '1', course_id: '201303' });

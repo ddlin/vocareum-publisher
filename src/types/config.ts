@@ -100,14 +100,6 @@ export function resolveArchitecture(
 }
 
 /**
- * Get the correct directory set for a given labtype.
- * Use this instead of hardcoded directory lists.
- */
-export function getDirectoriesForLabtype(labtype: string | null | undefined): DirectoryType[] {
-  return detectArchitecture(labtype) === 'elite' ? ELITE_DIRECTORIES : CONTAINER_DIRECTORIES;
-}
-
-/**
  * Default directories used when architecture cannot be determined.
  * This is the union of both architectures (minus 'course') for backward
  * compatibility with configs that don't specify labtype.
@@ -685,6 +677,8 @@ export const PublishHistorySchema = z.object({
   content_state: z.record(z.string(), z.string()),
   settings_state: z.record(z.string(), z.unknown()).optional(),
   file_size_state: z.record(z.string(), z.number()).optional(),
+  /** How each `content_state` value was produced; see core/provenance.ts. */
+  content_source: z.record(z.string(), z.enum(['push', 'elite', 'container'])).optional(),
   changes: HistoryChangesSchema.optional(),
   created: z.array(HistoryCreatedEntitySchema).optional(),
   updated: z.array(HistoryUpdatedEntitySchema).optional(),

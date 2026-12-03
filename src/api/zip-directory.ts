@@ -3,8 +3,9 @@
  * (inside `downloadContent`)", steps 1–9). `downloadContent` calls
  * `tryZipDirectory` before the walk: `'used'` means the directory is done
  * (committed, with any missing names handed to the walk; or found empty at
- * step 1, which ends exactly as the walk of an empty listing ends); `'walk'`
- * means the caller walks it exactly as today.
+ * step 1, which ends exactly as the walk of an empty listing ends);
+ * `{ walk: reason }` means the caller walks it exactly as today (or, for a
+ * zip-only read, reports the reason instead).
  *
  * I5: nothing here touches the FileMap, the budget, failures or managed links
  * before step 9 (commit). The only run state written on a fallback is the
@@ -62,6 +63,8 @@ export interface ZipDirectoryArgs {
   isMissingDirectory: (error: unknown, apiDirPath: string) => boolean;
   /** The walk's per-entry logic for one directory, restricted to the `only` names. */
   walk: (relativePath: string, depth: number, preListed: FileInfo[], only: ReadonlySet<string>) => Promise<void>;
+  /** A zip-only read (push verification): a miss is never walked, so the warning must not say it is. */
+  zipOnly?: boolean;
 }
 
 /** One trailing `/` removed: the normalisation every zip-path rule uses (spec step 5). */
@@ -119,18 +122,22 @@ async function readBounded(
  * limit) propagate exactly as the walk's do.
  *
  * @returns `'used'` when the directory is done (committed, or empty at step 1);
- *   `'walk'` when the caller must walk it
+ *   `{ walk: reason }` when the caller must walk it: the `zip_not_used` reason,
+ *   or `'missing'` when step 1 got the API's "doesn't exist" answer
  */
-export async function tryZipDirectory(args: ZipDirectoryArgs): Promise<'used' | 'walk'> {
+export async function tryZipDirectory(
+  args: ZipDirectoryArgs,
+): Promise<'used' | { walk: ZipNotUsedReason | 'missing' }> {
   const { client, partId, directory, budget, state } = args;
 
-  const notUsed = (reason: ZipNotUsedReason, quarantines: boolean): 'walk' => {
+  const notUsed = (reason: ZipNotUsedReason, quarantines: boolean): { walk: ZipNotUsedReason } => {
     if (quarantines) { state.quarantined = true; }
     client.events.emit(warnEvent(
-      `Not using the zip download for ${directory}/ of part ${partId} (${reason}); downloading it file by file`,
+      `Not using the zip download for ${directory}/ of part ${partId} (${reason}); ` +
+        (args.zipOnly === true ? 'vocgit cannot check it without the zip' : 'downloading it file by file'),
       zipNotUsedDiagnostic(partId, directory, reason, quarantines),
     ));
-    return 'walk';
+    return { walk: reason };
   };
 
   if (state.quarantined) { return notUsed('quarantined', false); }
@@ -139,7 +146,7 @@ export async function tryZipDirectory(args: ZipDirectoryArgs): Promise<'used' | 
   // checkTopLevel and is unreachable before the start request (spec memory
   // bound); step 7 lists again.
   const top = await checkTopLevel(args);
-  if (top === 'missing') { return 'walk'; }
+  if (top === 'missing') { return { walk: 'missing' }; }
   if (top === 'empty') { return 'used'; }
   if (top !== 'proceed') { return notUsed(top, false); }
 

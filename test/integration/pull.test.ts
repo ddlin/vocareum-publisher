@@ -43,6 +43,8 @@ vi.mock('../../src/utils/env', () => ({
 vi.mock('../../src/utils/files', async () => ({
     // Pure matcher used by the pull service: the real one.
     compileExcludedPathMatcher: (await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')).compileExcludedPathMatcher,
+    // Pure: the hash of a read, for its content_source. The real one.
+    hashFileMap: (await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')).hashFileMap,
     pathExists: vi.fn().mockImplementation((p) => {
         // Return false for the new directory so it can be created
         if (typeof p === 'string' && p.includes('remote-assignment')) {

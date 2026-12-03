@@ -62,6 +62,24 @@ vi.mock('../../src/utils/git', () => ({
 }));
 
 const COURSE = 'c1';
+/** A stale stored hash (hash-shaped, so a `push` source makes it trusted). */
+const OLD_HASH = 'f'.repeat(64);
+const OLD = 'e'.repeat(64);
+const OLD_2 = 'd'.repeat(64);
+const OLD_SCRIPTS = 'c'.repeat(64);
+const OLD_ASNLIB = 'b'.repeat(64);
+
+/**
+ * A hand-seeded history stands in for one vocgit's own push wrote: these tests
+ * are about the asnlib guard, so push planning's layout check must trust it
+ * rather than verify it (reconciler-layout.test.ts covers that check). Only
+ * `historyFor` applies it; a second push reads the sources the first one
+ * actually wrote.
+ */
+function pushOwned(history: PublishHistory): PublishHistory {
+  const keys = Object.keys(history.content_state ?? {});
+  return { ...history, content_source: Object.fromEntries(keys.map((k) => [k, 'push' as const])) };
+}
 const ELITE = ['resource/', 'work/'];
 const CONTAINER = ['resource/', 'voc/', 'work/'];
 const ALIAS_MESSAGE =
@@ -212,10 +230,10 @@ async function historyFor(
       state[path.join(lab.path, 'part1', dir)] = await hashOf(config, lab.path, dir);
     }
   }
-  return {
+  return pushOwned({
     timestamp: '2026-11-01T00:00:00Z', commit_sha: 'x', published_by: 't', status: 'success',
     content_state: { ...state, ...overrides },
-  } as PublishHistory;
+  } as PublishHistory);
 }
 
 interface Run {
@@ -258,7 +276,7 @@ async function changedAsnlibWorld(): Promise<{ labs: Lab[]; config: Config }> {
   const labs: Lab[] = [{ path: 'lab1', assignmentId: 'a1', partId: 'p1' }];
   await writeFiles('lab1/part1', { 'startercode/main.py': 'print(1)\n', 'asnlib/grader.py': 'v1\n' });
   remoteFrom(labs);
-  const history = await historyFor(labs, { [path.join('lab1', 'part1', 'asnlib')]: 'old-hash' });
+  const history = await historyFor(labs, { [path.join('lab1', 'part1', 'asnlib')]: OLD_HASH });
   return { labs, config: makeConfig(labs, history) };
 }
 
@@ -351,7 +369,7 @@ describe('S32: asnlib changed on an existing part', () => {
 // ── S32a / matrix: recovery ───────────────────────────────────────────────────
 
 describe('S32a / push guard, recovered', () => {
-  it('S32a: --force-all refused after a transient root error; the next plain push plans asnlib (marker) and uploads it; the push after does not plan it or list the root', async () => {
+  it('S32a: --force-all refused after a transient root error; the next plain push plans asnlib (marker) and uploads it; the push after does not plan it (the root is listed only for the part\'s layout)', async () => {
     const labs: Lab[] = [{ path: 'lab1', assignmentId: 'a1', partId: 'p1' }];
     await writeFiles('lab1/part1', { 'startercode/main.py': 'print(1)\n', 'asnlib/grader.py': 'v1\n' });
     remoteFrom(labs);
@@ -375,7 +393,9 @@ describe('S32a / push guard, recovered', () => {
     rootRequests = [];
     const after = await push(makeConfig(labs, second.history));
     expect(uploads).toEqual([]);
-    expect(rootRequests).toEqual([]);
+    // One listing, for the part's layout; the guard adds none.
+    expect(rootRequests.filter((r) => r.page === 0).map((r) => r.url))
+      .toEqual([`/courses/${COURSE}/assignments/a1/parts/p1/files`]);
     expect(asnlibUploads()).toEqual([]);
     expect(after.result.success).toBe(true);
   });
@@ -388,7 +408,7 @@ describe('S33: incomplete-pull and container-asnlib blocks in one part', () => {
     const { labs } = await changedAsnlibWorld();
     const history = await historyFor(labs, {
       'lab1/part1/startercode': INCOMPLETE_PULL_MARKER,
-      'lab1/part1/asnlib': 'old-hash',
+      'lab1/part1/asnlib': OLD_HASH,
     });
     const run = await push(makeConfig(labs, history));
 
@@ -437,7 +457,9 @@ describe('S34: create path', () => {
     expect(part(run.plan, 1).blockedDirectories).toEqual([{ dir: 'asnlib', reason: 'container-asnlib' }]);
     expect(uploads).toEqual([{ partId: 'p2', dir: 'startercode' }]);
     expect(blockedEvents(run.events)[0].data).toEqual({ part_id: 'p2', directory: 'asnlib', reason: 'container-asnlib' });
-    expect(run.history?.content_state?.['lab2/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
+    // A new asnlib (no stored value) stays new: the next push plans it and the guard decides again.
+    expect(run.history?.content_state ?? {}).not.toHaveProperty('lab2/part1/asnlib');
+    expect(run.history?.content_source ?? {}).not.toHaveProperty('lab2/part1/asnlib');
   });
 
   it('S34: another configured part on Elite decides: uploaded', async () => {
@@ -494,7 +516,9 @@ describe('S34: create path', () => {
     expect(uploads).toEqual([{ partId: 'p1', dir: 'startercode' }]);
     const [blocked] = blockedEvents(first.events);
     expect(blocked.message).toBe(`Not pushing \`lab1/part1/asnlib\`: ${NO_PART_MESSAGE}.`);
-    expect(first.history?.content_state?.['lab1/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
+    // A new asnlib stays new (no marker): the next push plans it again.
+    expect(first.history?.content_state ?? {}).not.toHaveProperty('lab1/part1/asnlib');
+    expect(first.history?.content_source).toEqual({ 'lab1/part1/startercode': 'push' });
   });
 
   it('S34: no configured part, then a second push on an Elite course: uploaded', async () => {
@@ -517,7 +541,51 @@ describe('S34: create path', () => {
     const second = await push(makeConfig(labs, first.history));
     expect(asnlibUploads()).toEqual([]);
     expect(blockedEvents(second.events)[0].message).toBe(`Not pushing \`lab1/part1/asnlib\`: ${ALIAS_MESSAGE}`);
-    expect(second.history?.content_state?.['lab1/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
+    expect(second.history?.content_state ?? {}).not.toHaveProperty('lab1/part1/asnlib');
+  });
+});
+
+describe('final review I1: create with retained asnlib history and no evidence part', () => {
+  /** A repo moved to a new course: IDs reset, history kept (legacy: no sources). */
+  async function movedRepoWorld(asnlibValue: (local: string) => string): Promise<Config> {
+    await writeFiles('lab1/part1', { 'startercode/main.py': 'a\n', 'asnlib/g.py': 'a\n' });
+    m.copyAssignment.mockResolvedValue({ assignment_id: 'a1', parts: [{ part_id: 'p1', seqnum: '0' }] });
+    const fresh: Lab[] = [{ path: 'lab1', assignmentId: null, partId: null, template: 'tmpl-9' }];
+    remoteFrom(fresh);
+    const config = makeConfig(fresh);
+    const history = {
+      timestamp: '2026-11-01T00:00:00Z', commit_sha: 'x', published_by: 't', status: 'success',
+      content_state: {
+        'lab1/part1/startercode': await hashOf(config, 'lab1', 'startercode'),
+        'lab1/part1/asnlib': asnlibValue(await hashOf(config, 'lab1', 'asnlib')),
+      },
+    } as PublishHistory;
+    return makeConfig(fresh, history);
+  }
+
+  it('I1: a retained legacy asnlib hash equal to local is rewritten to push-incomplete/push; the next push (update, Elite) uploads it', async () => {
+    const config = await movedRepoWorld((local) => local);
+    const first = await push(config);
+    expect(asnlibUploads()).toEqual([]);
+    expect(blockedEvents(first.events)[0].message).toBe(`Not pushing \`lab1/part1/asnlib\`: ${NO_PART_MESSAGE}.`);
+    expect(first.history?.content_state?.['lab1/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
+    expect(first.history?.content_source?.['lab1/part1/asnlib']).toBe('push');
+
+    const labs: Lab[] = [{ path: 'lab1', assignmentId: 'a1', partId: 'p1' }];
+    remoteFrom(labs);
+    uploads = [];
+    rootBody = pagesOf(ELITE);
+    const second = await push(makeConfig(labs, first.history));
+    expect(asnlibUploads()).toEqual([{ partId: 'p1', dir: 'asnlib' }]);
+    expect(second.result.success).toBe(true);
+  });
+
+  it('I1: a retained incomplete-pull asnlib on create is left as incomplete-pull', async () => {
+    const config = await movedRepoWorld(() => INCOMPLETE_PULL_MARKER);
+    const first = await push(config);
+    expect(asnlibUploads()).toEqual([]);
+    expect(first.history?.content_state?.['lab1/part1/asnlib']).toBe(INCOMPLETE_PULL_MARKER);
+    expect(first.history?.content_source ?? {}).not.toHaveProperty('lab1/part1/asnlib');
   });
 });
 
@@ -653,15 +721,15 @@ describe('S37: --abort-on-error', () => {
     await writeFiles('lab2/part1', { 'startercode/main.py': '2\n', 'asnlib/g.py': '2\n' });
     remoteFrom(labs);
     const history = await historyFor(labs, {
-      'lab1/part1/asnlib': 'old', 'lab1/part1/startercode': 'old', 'lab2/part1/startercode': 'old-2',
+      'lab1/part1/asnlib': OLD, 'lab1/part1/startercode': OLD, 'lab2/part1/startercode': OLD_2,
     });
     const run = await push(makeConfig(labs, history), { abortOnError: true });
 
     expect(uploads).toEqual([]);
     expect(run.result.failed.map((f) => f.id)).toEqual(['lab1/part1/asnlib']);
     expect(run.history?.content_state?.['lab1/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
-    expect(run.history?.content_state?.['lab1/part1/startercode']).toBe('old');
-    expect(run.history?.content_state?.['lab2/part1/startercode']).toBe('old-2');
+    expect(run.history?.content_state?.['lab1/part1/startercode']).toBe(OLD);
+    expect(run.history?.content_state?.['lab2/part1/startercode']).toBe(OLD_2);
   });
 
   it('S37 / push guard, abort: incomplete-pull listed before asnlib in the same part: both recorded, asnlib marker, incomplete-pull kept; next plain push plans asnlib', async () => {
@@ -670,8 +738,8 @@ describe('S37: --abort-on-error', () => {
     remoteFrom(labs);
     const history = await historyFor(labs, {
       'lab1/part1/startercode': INCOMPLETE_PULL_MARKER,
-      'lab1/part1/scripts': 'old-scripts',
-      'lab1/part1/asnlib': 'old-asnlib',
+      'lab1/part1/scripts': OLD_SCRIPTS,
+      'lab1/part1/asnlib': OLD_ASNLIB,
     });
     const run = await push(makeConfig(labs, history), { abortOnError: true });
 
@@ -681,7 +749,7 @@ describe('S37: --abort-on-error', () => {
     expect(uploads).toEqual([]);
     expect(run.history?.content_state?.['lab1/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
     expect(run.history?.content_state?.['lab1/part1/startercode']).toBe(INCOMPLETE_PULL_MARKER);
-    expect(run.history?.content_state?.['lab1/part1/scripts']).toBe('old-scripts');
+    expect(run.history?.content_state?.['lab1/part1/scripts']).toBe(OLD_SCRIPTS);
 
     // The marker makes the next plain push plan asnlib again (and refuse it again).
     rootRequests = [];
@@ -698,7 +766,7 @@ describe('S37: --abort-on-error', () => {
     await writeFiles('lab0/part1', { 'startercode/main.py': '0\n' });
     await writeFiles('lab1/part1', { 'startercode/main.py': '1\n', 'asnlib/g.py': '1\n' });
     remoteFrom([labs[1]]); // lab0's assignment was deleted remotely: an 'error' action
-    const history = await historyFor(labs, { 'lab1/part1/asnlib': 'old' });
+    const history = await historyFor(labs, { 'lab1/part1/asnlib': OLD });
     const run = await push(makeConfig(labs, history), { abortOnError: true });
 
     expect(run.result.failed.map((f) => f.id)).toEqual(['gone']);
@@ -727,12 +795,13 @@ describe('S44: block objects through every consumer', () => {
 // ── matrix rows ───────────────────────────────────────────────────────────────
 
 describe('matrix: alias, push ... / push guard ...', () => {
-  it('alias, push unchanged: asnlib hash matches, so no root listing and nothing uploaded', async () => {
+  it('alias, push unchanged: asnlib hash matches, so the guard lists nothing (only the layout listing) and nothing is uploaded', async () => {
     const labs: Lab[] = [{ path: 'lab1', assignmentId: 'a1', partId: 'p1' }];
     await writeFiles('lab1/part1', { 'startercode/main.py': '1\n', 'asnlib/public/docs/a.md': 'x\n' });
     remoteFrom(labs);
     const run = await push(makeConfig(labs, await historyFor(labs)));
-    expect(rootRequests).toEqual([]);
+    expect(rootRequests.filter((r) => r.page === 0).map((r) => r.url))
+      .toEqual([`/courses/${COURSE}/assignments/a1/parts/p1/files`]);
     expect(uploads).toEqual([]);
     expect(run.result.success).toBe(true);
   });
@@ -741,7 +810,7 @@ describe('matrix: alias, push ... / push guard ...', () => {
     const labs: Lab[] = [{ path: 'lab1', assignmentId: 'a1', partId: 'p1' }];
     await writeFiles('lab1/part1', { 'startercode/main.py': '1\n', 'asnlib/g.py': '1\n' });
     remoteFrom(labs);
-    const history = await historyFor(labs, { 'lab1/part1/asnlib': 'old', 'lab1/part1/startercode': 'old' });
+    const history = await historyFor(labs, { 'lab1/part1/asnlib': OLD, 'lab1/part1/startercode': OLD });
     const run = await push(makeConfig(labs, history));
     expect(uploads).toEqual([{ partId: 'p1', dir: 'startercode' }]);
     expect(run.history?.content_state?.['lab1/part1/startercode']).toBe(await hashOf(makeConfig(labs), 'lab1', 'startercode'));
@@ -819,7 +888,7 @@ describe('matrix: alias, push ... / push guard ...', () => {
     expect(asnlibUploads()).toEqual([{ partId: 'p1', dir: 'asnlib' }]);
   });
 
-  it('the root is listed once per course per run, however many parts plan asnlib', async () => {
+  it('each part\'s root is listed once per run: the layout and the guard share the listing', async () => {
     const labs: Lab[] = [
       { path: 'lab1', assignmentId: 'a1', partId: 'p1' },
       { path: 'lab2', assignmentId: 'a2', partId: 'p2' },
@@ -828,7 +897,11 @@ describe('matrix: alias, push ... / push guard ...', () => {
     await writeFiles('lab2/part1', { 'startercode/main.py': '2\n', 'asnlib/g.py': '2\n' });
     remoteFrom(labs);
     await push(makeConfig(labs, await historyFor(labs, { 'lab1/part1/asnlib': 'o', 'lab2/part1/asnlib': 'o' })));
-    expect(rootRequests.filter((r) => r.page === 0)).toHaveLength(1);
+    // Evidence is per part now, never per course.
+    expect(rootRequests.filter((r) => r.page === 0).map((r) => r.url).sort()).toEqual([
+      `/courses/${COURSE}/assignments/a1/parts/p1/files`,
+      `/courses/${COURSE}/assignments/a2/parts/p2/files`,
+    ]);
   });
 
   it('the guard runs only for push: reconcile without it (pull) never lists the root', async () => {
@@ -848,8 +921,8 @@ describe('--sync-deletes with a refused asnlib (Container course)', () => {
     await writeFiles('lab1/part1', { 'startercode/main.py': 'print(1)\n', 'asnlib/grader.py': 'v1\n' });
     remoteFrom(labs);
     const history = await historyFor(labs, {
-      [path.join('lab1', 'part1', 'startercode')]: 'old-hash',
-      [path.join('lab1', 'part1', 'asnlib')]: 'old-hash',
+      [path.join('lab1', 'part1', 'startercode')]: OLD_HASH,
+      [path.join('lab1', 'part1', 'asnlib')]: OLD_HASH,
     });
     rootBody = pagesOf(CONTAINER);
     answerListings = true;
@@ -886,7 +959,8 @@ describe('--sync-deletes with a refused asnlib (Container course)', () => {
     expect(otherRequests).toEqual([]);
     expect(syncCalls.map((c) => [c.partId, c.dir, c.options.syncDeletes])).toEqual([['p2', 'startercode', true]]);
     expect(blockedEvents(run.events)[0].data).toEqual({ part_id: 'p2', directory: 'asnlib', reason: 'container-asnlib' });
-    expect(run.history?.content_state?.['lab2/part1/asnlib']).toBe(PUSH_INCOMPLETE_MARKER);
+    // New asnlib: no marker (it stays new).
+    expect(run.history?.content_state ?? {}).not.toHaveProperty('lab2/part1/asnlib');
   });
 });
 
