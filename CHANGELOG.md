@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-12-03
+
 ### Added
 - **Per-part API paths.** When `vocareum.architecture` is not set, each part's
   paths (`/resource/<dir>` or `/voc/<dir>`) come from that part's own workspace
