@@ -803,7 +803,12 @@ describe('S30 round-trip matrix: placeholder and type changes', () => {
       .file('/voc/startercode/d/c.txt', 'c\n'));
     walked.tree.remove('/voc/startercode/d').file('/voc/startercode/d', 'now a file\n');
     const walkRun = await walked.drift(walked.zipFromEnv({ VOCAREUM_PULL_ZIP: 'off' }));
-    expect(walkRun.inspection.contentDriftIncomplete).toEqual(run.inspection.contentDriftIncomplete);
+    // Same outcome both ways. Each run has its own workspace, and some
+    // platforms (macOS) put the absolute path in the EISDIR message, so the
+    // root is masked before comparing.
+    const masked = (r: typeof run, root: string): unknown =>
+      r.inspection.contentDriftIncomplete?.map((s) => ({ ...s, reason: s.reason.split(root).join('<root>') }));
+    expect(masked(walkRun, walked.root)).toEqual(masked(run, w.root));
   });
 });
 
