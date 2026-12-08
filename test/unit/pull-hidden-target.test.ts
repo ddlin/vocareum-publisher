@@ -308,6 +308,93 @@ describe('pull never writes or unlinks through a link into a dot path (P2)', () 
     expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
   });
 
+  it('FW1a: only a protected alias differs (ordinary stored hash) → a drift entry, not clean; not written, hash kept, failed', async () => {
+    await put('asn1/.private/key', 'SECRET');
+    await put('asn1/startercode/a.txt', 'same');
+    await fs.symlink('../.private', path.join(workspaceRoot, 'asn1/startercode/alias'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.txt': Buffer.from('same'),
+      'startercode/alias/key': Buffer.from('REMOTE'),
+    });
+
+    const config = withHistory(makeConfig(['startercode']), { 'asn1/startercode': 'OLD-SC' });
+    const run = await driftCheck(config);
+    // The check must reach apply: an empty drift list prints "No sync issues found".
+    expect(run.drift).toHaveLength(1);
+    const part = run.drift[0].partsDrift[0];
+    expect(part.fileDiffs).toEqual([]);
+    expect(part.hiddenTargetSkipped).toEqual(['startercode/alias/key']);
+
+    const applied = await applyDrift(config, run);
+    expect(await read('asn1/.private/key')).toBe('SECRET');
+    expect(applied.result.filesNotWritten).toBe(1);
+    expect(applied.entry?.status).toBe('failed');
+    expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
+    expect(applied.entry?.failed).toContainEqual(expect.objectContaining({ type: 'file', id: 'asn1/startercode' }));
+  });
+
+  it('FW1a: a declined drift with a planning-time skip still counts the file as not written', async () => {
+    await put('asn1/.private/key', 'SECRET');
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/startercode'), { recursive: true });
+    await fs.symlink('../.private', path.join(workspaceRoot, 'asn1/startercode/alias'));
+    mockDownloadContent.mockResolvedValue({ 'startercode/alias/key': Buffer.from('REMOTE') });
+
+    const config = withHistory(makeConfig(['startercode']), { 'asn1/startercode': 'OLD-SC' });
+    const run = await driftCheck(config);
+    const { ctx } = makeCtx(config);
+    const applyConfigUpdate = vi.fn().mockResolvedValue(undefined);
+    const inspection: PullInspection = { orphans: [], stale: [], settingsDrift: [], contentDrift: run.drift };
+    const result = await applyPull({ applyConfigUpdate } as LockedSession, ctx,
+      { batch: false, verbose: false, skipContent: false }, inspection,
+      resolver({ resolveContentDriftAction: vi.fn().mockResolvedValue('skip') }));
+    expect(result.filesNotWritten).toBe(1);
+    // A skipped check writes nothing on its own.
+    expect(applyConfigUpdate).not.toHaveBeenCalled();
+    expect(await read('asn1/.private/key')).toBe('SECRET');
+  });
+
+  it('FW1b: alias + an ordinary changed file in one directory, accepted → a.txt written, hash NOT advanced, failed', async () => {
+    await put('asn1/.private/key', 'SECRET');
+    await put('asn1/startercode/a.txt', 'OLD');
+    await fs.symlink('../.private', path.join(workspaceRoot, 'asn1/startercode/alias'));
+    await put('asn1/scripts/run.sh', 'old');
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.txt': Buffer.from('NEW'),
+      'startercode/alias/key': Buffer.from('REMOTE'),
+      'scripts/run.sh': Buffer.from('new'),
+    });
+
+    const config = withHistory(makeConfig(), { 'asn1/startercode': 'OLD-SC', 'asn1/scripts': 'OLD-SCR' });
+    const run = await driftCheck(config);
+    const applied = await applyDrift(config, run);
+    expect(await read('asn1/.private/key')).toBe('SECRET');
+    expect(await read('asn1/startercode/a.txt')).toBe('NEW');
+    expect(await read('asn1/scripts/run.sh')).toBe('new');
+    expect(applied.result.filesNotWritten).toBe(1);
+    expect(applied.entry?.status).toBe('failed');
+    expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
+    expect(applied.entry?.content_state['asn1/scripts']).toMatch(/^[0-9a-f]{64}$/);
+    expect(applied.entry?.failed).toContainEqual(expect.objectContaining({ type: 'file', id: 'asn1/startercode' }));
+  });
+
+  it('FW1c: startercode -> .private, deletion only → .private file kept, not clean, hash kept, failed', async () => {
+    await put('asn1/.private/key', 'SECRET');
+    await fs.symlink('.private', path.join(workspaceRoot, 'asn1/startercode'));
+    mockDownloadContent.mockResolvedValue({});
+
+    const config = withHistory(makeConfig(['startercode']), { 'asn1/startercode': 'OLD-SC' });
+    const run = await driftCheck(config);
+    expect(run.drift).toHaveLength(1);
+    expect(run.drift[0].partsDrift[0].hiddenTargetSkipped).toEqual(['startercode/key']);
+    expect(run.drift[0].partsDrift[0].fileDiffs).toEqual([]);
+
+    const applied = await applyDrift(config, run);
+    expect(await read('asn1/.private/key')).toBe('SECRET');
+    expect(applied.result.filesNotWritten).toBe(1);
+    expect(applied.entry?.status).toBe('failed');
+    expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
+  });
+
   it('H17b: import into a tree where startercode -> .private → nothing created under .private', async () => {
     await put('target/.private/key', 'SECRET');
     await fs.symlink('.private', path.join(workspaceRoot, 'target/startercode'));

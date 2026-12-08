@@ -439,6 +439,11 @@ export interface PartContentDrift {
   /** Marked directories this check could NOT complete (a remote file could not
    *  be written locally). Their marker is kept: never hashed on apply. */
   stillIncompleteDirectories?: DirectoryType[];
+  /** Paths this check could not compare or write because a symlink resolves
+   *  them into a dot path (P2). Their directories stay unsynced: apply counts
+   *  them as not written, keeps the stored hash and records a failure, the
+   *  same as a write-time skip. */
+  hiddenTargetSkipped?: string[];
   /** What the check's read of each directory proves, for the `content_source`
    *  apply writes beside a hash. Never serialized. */
   directoryReads?: Partial<Record<DirectoryType, DirectoryRead>>;
@@ -1400,6 +1405,10 @@ async function walkLocalDirectory(
   return result;
 }
 
+/** History error for a directory left unsynced by a hidden-target skip (P2). */
+const HIDDEN_TARGET_NOT_WRITTEN =
+  'not written: a symlink makes some of its files resolve into a dot-named path; its stored hash was not advanced';
+
 /**
  * The skip reason for marked directories a drift check could not complete.
  * Shared with apply, which records these causes as file failures and must
@@ -1594,6 +1603,10 @@ export async function detectContentDrift(
         // locally (escaping or symlinked local path). Such a directory is not
         // complete, so its incomplete-pull marker must survive recovery.
         const omittedDirs = new Set<string>();
+        // Paths dropped because a link resolves them into a dot path: unlike
+        // other omissions they leave a directory pull cannot finish, so they
+        // travel to apply (FW1) instead of ending as a warning.
+        const hiddenTargetSkipped: string[] = [];
 
         for (const [remotePath, remoteContent] of Object.entries(remoteFiles)) {
           validatePath(localBaseAbs, remotePath);
@@ -1618,6 +1631,7 @@ export async function detectContentDrift(
               warnFn(`Skipping "${remotePath}" in content drift check for "${assignment.name}": a symlink makes it resolve into a dot-named path`,
                 { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'hidden_target' } });
               omittedDirs.add(remotePath.split('/')[0]);
+              hiddenTargetSkipped.push(remotePath);
               continue;
             }
             // apply writes this file through writeFileUnderBase, which refuses to
@@ -1704,6 +1718,7 @@ export async function detectContentDrift(
               warnFn(`Skipping "${relativePath}" in content drift check for "${assignment.name}": a symlink makes it resolve into a dot-named path`,
                 { code: 'symlink_skipped', data: { assignment: assignment.name, path: relativePath, reason: 'hidden_target' } });
               omittedDirs.add(relativePath.split('/')[0]);
+              hiddenTargetSkipped.push(relativePath);
               continue;
             }
             fileDiffs.push({ filePath: relativePath, status: 'deleted' });
@@ -1769,7 +1784,10 @@ export async function detectContentDrift(
         // A still-incomplete directory with nothing else to change must still
         // reach apply, or its failed recovery leaves no publish_history entry
         // (AGENTS.md #9) and a mixed run can record plain success.
-        if (fileDiffs.length > 0 || incompleteDirectories.length > 0 || stillIncomplete.length > 0) {
+        // A hidden-target skip must reach apply too: with nothing else to
+        // change the run would otherwise read as clean (exit 0).
+        if (fileDiffs.length > 0 || incompleteDirectories.length > 0 || stillIncomplete.length > 0 ||
+            hiddenTargetSkipped.length > 0) {
           partsDrift.push({
             partId: configPart.part_id,
             partName: configPart.name ?? 'Part',
@@ -1780,6 +1798,7 @@ export async function detectContentDrift(
             directoryReads: Object.fromEntries(reads),
             ...(incompleteDirectories.length > 0 ? { incompleteDirectories } : {}),
             ...(stillIncomplete.length > 0 ? { stillIncompleteDirectories: stillIncomplete } : {}),
+            ...(hiddenTargetSkipped.length > 0 ? { hiddenTargetSkipped: [...hiddenTargetSkipped].sort() } : {}),
           });
         }
       }
@@ -2231,6 +2250,19 @@ export async function applyPull(
             error: 'still incomplete: some remote files could not be written locally; push still refuses it',
           });
         }
+        for (const filePath of partDrift.hiddenTargetSkipped ?? []) {
+          events.emit({ level: 'plain', message: `    ! ${filePath} (not written: a symlink makes it resolve into a dot-named path)` });
+        }
+        // Not written whatever the user chooses: no answer lets pull write
+        // these, so the run is partial (exit 6) and never reads as clean.
+        result.filesNotWritten += partDrift.hiddenTargetSkipped?.length ?? 0;
+        for (const dir of new Set((partDrift.hiddenTargetSkipped ?? []).map((f) => f.split('/')[0]))) {
+          stillIncompleteSeen.push({
+            type: 'file',
+            id: path.join(drift.assignmentPath, partDrift.partPath === '.' ? '' : partDrift.partPath, dir),
+            error: HIDDEN_TARGET_NOT_WRITTEN,
+          });
+        }
       }
 
       const action = await resolver.resolveContentDriftAction(issue);
@@ -2270,6 +2302,9 @@ export async function applyPull(
           hiddenSkipped.push(...await writeFilesToDirectory(
             assignmentAbs, partDrift.partPath, blocked, drift.assignmentName, verbose, events));
           result.filesNotWritten += hiddenSkipped.length;
+          // Planning-time skips were counted above; their directories are
+          // left unsynced below exactly like write-time ones.
+          hiddenSkipped.push(...(partDrift.hiddenTargetSkipped ?? []));
 
           // Scaffold the part's configured directories (parity with import): any
           // declared directory that is empty on the remote — so it received no
@@ -2308,7 +2343,7 @@ export async function applyPull(
             driftStillIncomplete.push({
               type: 'file',
               id: path.join(localBasePath, dir),
-              error: 'not written: a symlink makes some of its files resolve into a dot-named path; its stored hash was not advanced',
+              error: HIDDEN_TARGET_NOT_WRITTEN,
             });
           }
 

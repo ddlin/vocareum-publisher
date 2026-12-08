@@ -573,6 +573,31 @@ describe('pullCommand content-drift gating', () => {
     }
   });
 
+  it('FW1a: only a link into a dot path differs → not "No sync issues found"; Not written, exit 6', async () => {
+    const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'voc-pull-hidden-alias-'));
+    try {
+      const part = path.join(workspace, 'lab1', 'part1');
+      await fs.mkdir(path.join(part, '.private'), { recursive: true });
+      await fs.writeFile(path.join(part, '.private', 'key'), 'SECRET');
+      await fs.mkdir(path.join(part, 'startercode'), { recursive: true });
+      await fs.writeFile(path.join(part, 'startercode', 'a.txt'), 'same');
+      await fs.symlink('../.private', path.join(part, 'startercode', 'alias'));
+      vi.mocked(downloadContent).mockResolvedValue({
+        'startercode/a.txt': Buffer.from('same'),
+        'startercode/alias/key': Buffer.from('REMOTE'),
+      });
+
+      for (const mode of [{ nonInteractive: true }, { batch: true }]) {
+        await expect(pullCommand({ ...mode, content: true, assignment: ['lab1'], root: workspace }))
+          .rejects.toMatchObject({ exitCode: 6 });
+      }
+      expect(loggerSuccessMock).not.toHaveBeenCalledWith('No sync issues found.');
+      expect(await fs.readFile(path.join(part, '.private', 'key'), 'utf8')).toBe('SECRET');
+    } finally {
+      await fs.rm(workspace, { recursive: true, force: true });
+    }
+  });
+
   it('does not read local drift-comparison files through symlinks escaping the part directory', async () => {
     const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'voc-pull-read-'));
     const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'voc-pull-outside-'));
