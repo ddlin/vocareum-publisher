@@ -1,5 +1,6 @@
 import * as path from 'path';
 import { promises as fs } from 'fs';
+import { hasDotSegment } from './dot-paths';
 
 /**
  * True when `targetAbs` is equal to or below `baseAbs` lexically. Inputs are
@@ -53,4 +54,47 @@ export async function isPathConfinedToBase(basePath: string, targetPath: string)
 
   const targetReal = await deepestExistingRealpath(targetAbs);
   return targetReal === baseReal || targetReal.startsWith(baseReal + path.sep);
+}
+
+/**
+ * True when writing or unlinking `relativePath` under the part directory would
+ * land in a dot path once links are followed (P2): the deepest existing
+ * ancestor of its parent, resolved, has a dot segment relative to the resolved
+ * part directory. `startercode -> .private` and `startercode/alias ->
+ * ../.private` both make `startercode/alias/key` hidden. Only the part-relative
+ * portion is judged, so a part under `.course/a1` is not hidden by its own
+ * location. A target resolving outside the part is left to the confinement
+ * checks (`isPathConfinedToBase`); a missing base has nothing to follow.
+ *
+ * @param partBaseAbs - Absolute part directory
+ * @param relativePath - `/`-separated path relative to the part directory
+ */
+export async function resolvesToHiddenTarget(partBaseAbs: string, relativePath: string): Promise<boolean> {
+  let baseReal: string;
+  try {
+    baseReal = await fs.realpath(path.resolve(partBaseAbs));
+  } catch {
+    return false;
+  }
+  // The parent, resolved where it exists, plus the lexical tail that does not
+  // exist yet (and so will be created as named).
+  let existing = path.dirname(path.resolve(partBaseAbs, relativePath));
+  const tail: string[] = [];
+  let parentReal: string;
+  for (;;) {
+    try {
+      parentReal = await fs.realpath(existing);
+      break;
+    } catch {
+      const up = path.dirname(existing);
+      if (up === existing) { return false; }
+      tail.unshift(path.basename(existing));
+      existing = up;
+    }
+  }
+  const rel = path.relative(baseReal, path.join(parentReal, ...tail));
+  if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    return false;
+  }
+  return hasDotSegment(rel.split(path.sep).join('/'));
 }

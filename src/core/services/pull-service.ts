@@ -33,7 +33,7 @@ import {
   compileExcludedPathMatcher,
 } from '../../utils/files';
 import { hasDotSegment } from '../../utils/dot-paths';
-import { isPathConfinedToBase } from '../../utils/path-security';
+import { isPathConfinedToBase, resolvesToHiddenTarget } from '../../utils/path-security';
 import { getCommitSha, getGitUserName } from '../../utils/git';
 import type { PublishHistory, HistoryFailedEntity } from '../../types/config';
 import { mapAssignmentSettings, mapPartSettings } from '../../utils/settings';
@@ -784,23 +784,54 @@ export function splitWritesByDeletion(
 }
 
 /**
+ * The write-time half of P2: emits `symlink_skipped` (`hidden_target`) for a
+ * destination that resolves into a dot path and returns true so the caller
+ * skips it. Checked immediately before each write or unlink, because the tree
+ * can change between planning and apply (the confirmation prompt), and import
+ * plans nothing at all.
+ */
+async function skipHiddenTarget(
+  partBaseAbs: string,
+  relativePath: string,
+  assignmentName: string,
+  verb: 'write' | 'delete',
+  events: EventSink
+): Promise<boolean> {
+  if (!await resolvesToHiddenTarget(partBaseAbs, relativePath)) { return false; }
+  events.emit({
+    level: 'warn',
+    code: 'symlink_skipped',
+    message: `Not ${verb === 'write' ? 'writing' : 'deleting'} "${relativePath}" for "${assignmentName}": ` +
+      `a symlink makes it resolve into a dot-named path, which pull never changes`,
+    data: { assignment: assignmentName, path: relativePath, reason: 'hidden_target' },
+  });
+  return true;
+}
+
+/**
  * Unlinks one file the remote deleted. The path is re-checked against the part
  * base first: a symlink swapped in since drift detection must not be followed
- * out of the workspace. A missing file is the end state the delete wants; any
- * other failure is reported, not swallowed, and the apply continues.
+ * out of the workspace, nor into a dot path (P2). A missing file is the end
+ * state the delete wants; any other failure is reported, not swallowed, and
+ * the apply continues.
  */
 async function unlinkDeletedFile(
   localBaseAbs: string,
   filePath: string,
+  assignmentName: string,
   verbose: boolean,
   events: EventSink
 ): Promise<void> {
+  // A dot path is never deleted (P1); drift never plans one, this is the
+  // backstop.
+  if (hasDotSegment(filePath)) { return; }
   const localFilePath = path.join(localBaseAbs, filePath);
   try {
     if (!await isPathConfinedToBase(localBaseAbs, localFilePath)) {
       events.emit({ level: 'warn', message: `Not deleting ${filePath} (deleted on remote): it resolves outside ${localBaseAbs}` });
       return;
     }
+    if (await skipHiddenTarget(localBaseAbs, filePath, assignmentName, 'delete', events)) { return; }
     const fs = await import('fs/promises');
     await fs.unlink(localFilePath);
     if (verbose) {
@@ -817,6 +848,7 @@ async function writeFilesToDirectory(
   assignmentPath: string,
   partPath: string,
   files: FileMap,
+  assignmentName: string,
   verbose: boolean,
   events: EventSink
 ): Promise<void> {
@@ -827,6 +859,8 @@ async function writeFilesToDirectory(
     // Pull never writes a dot path (P1), whatever the map holds.
     if (hasDotSegment(relativePath)) { continue; }
     validatePath(basePath, relativePath);
+    // Nor through a link into one (P2); the rest of the map is still written.
+    if (await skipHiddenTarget(basePath, relativePath, assignmentName, 'write', events)) { continue; }
     await writeFileUnderBase(basePath, relativePath, content);
 
     const dirPath = path.dirname(path.join(basePath, relativePath));
@@ -981,7 +1015,7 @@ async function importAssignment(
     const directories = mergeDirectories(downloadPlan.directories, detectedDirs);
 
     if (fileCount > 0 && !usedExistingContent) {
-      await writeFilesToDirectory(localAbs, partPath, files, verbose, events);
+      await writeFilesToDirectory(localAbs, partPath, files, orphan.name, verbose, events);
     }
 
     // An unread directory is not scaffolded: an empty local copy would claim
@@ -1538,6 +1572,16 @@ export async function detectContentDrift(
               omittedDirs.add(remotePath.split('/')[0]);
               continue;
             }
+            // A link that resolves into a dot path (`alias -> ../.private`):
+            // writing through it would change a dot file, which pull never
+            // does (P2). Dropped from the write map too, since apply writes
+            // that map in full.
+            if (await resolvesToHiddenTarget(localBaseAbs, remotePath)) {
+              warnFn(`Skipping "${remotePath}" in content drift check for "${assignment.name}": a symlink makes it resolve into a dot-named path`,
+                { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'hidden_target' } });
+              omittedDirs.add(remotePath.split('/')[0]);
+              continue;
+            }
             // apply writes this file through writeFileUnderBase, which refuses to
             // write through ANY final symlink target — even one pointing inside the
             // part. Skip such files at detection time (lstat, so broken symlinks are
@@ -1614,6 +1658,14 @@ export async function detectContentDrift(
             const underLink = managedLinkCovering(relativePath, managedLinks);
             if (underLink !== undefined) {
               shadowedByLink.add(underLink);
+              continue;
+            }
+            // Reached through a link into a dot path: unlinking it would
+            // delete a dot file (P2).
+            if (await resolvesToHiddenTarget(localBaseAbs, relativePath)) {
+              warnFn(`Skipping "${relativePath}" in content drift check for "${assignment.name}": a symlink makes it resolve into a dot-named path`,
+                { code: 'symlink_skipped', data: { assignment: assignment.name, path: relativePath, reason: 'hidden_target' } });
+              omittedDirs.add(relativePath.split('/')[0]);
               continue;
             }
             fileDiffs.push({ filePath: relativePath, status: 'deleted' });
@@ -2161,13 +2213,13 @@ export async function applyPull(
           const { first, blocked } = splitWritesByDeletion(partDrift.remoteFiles, deletedPaths);
           const assignmentAbs = path.resolve(workspaceRoot, drift.assignmentPath);
 
-          await writeFilesToDirectory(assignmentAbs, partDrift.partPath, first, verbose, events);
+          await writeFilesToDirectory(assignmentAbs, partDrift.partPath, first, drift.assignmentName, verbose, events);
 
           for (const filePath of deletedPaths) {
-            await unlinkDeletedFile(localBaseAbs, filePath, verbose, events);
+            await unlinkDeletedFile(localBaseAbs, filePath, drift.assignmentName, verbose, events);
           }
 
-          await writeFilesToDirectory(assignmentAbs, partDrift.partPath, blocked, verbose, events);
+          await writeFilesToDirectory(assignmentAbs, partDrift.partPath, blocked, drift.assignmentName, verbose, events);
 
           // Scaffold the part's configured directories (parity with import): any
           // declared directory that is empty on the remote — so it received no
