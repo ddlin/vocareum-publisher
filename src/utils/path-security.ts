@@ -70,15 +70,69 @@ async function danglingLinkTarget(p: string): Promise<string | undefined> {
 }
 
 /**
+ * The resolved form of `startAbs` as a write would create it: the realpath of
+ * its deepest existing ancestor plus the lexical tail below it. Dangling links
+ * on the way are followed by hand, each relative target resolved against the
+ * link's REAL parent directory, as the OS does. Throws on hop exhaustion (a
+ * cycle) or any unexpected filesystem error.
+ */
+async function followDanglingLinks(startAbs: string): Promise<string> {
+  let existing = startAbs;
+  const tail: string[] = [];
+  let hops = 0;
+  for (;;) {
+    try {
+      return path.join(await fs.realpath(existing), ...tail);
+    } catch {
+      const target = await danglingLinkTarget(existing);
+      if (target !== undefined) {
+        // ELOOP's limit, so a cycle stops here and the caller falls back.
+        if (++hops > MAX_LINK_HOPS) { throw new Error('too many links'); }
+        existing = path.isAbsolute(target)
+          ? target
+          : path.resolve(await fs.realpath(path.dirname(existing)), target);
+        continue;
+      }
+      const up = path.dirname(existing);
+      if (up === existing) { throw new Error('no existing ancestor'); }
+      tail.unshift(path.basename(existing));
+      existing = up;
+    }
+  }
+}
+
+/**
+ * The realpath of the deepest existing ancestor of `startAbs` plus the lexical
+ * tail below it, with no link following beyond what realpath does.
+ */
+async function walkUpRealpath(startAbs: string): Promise<string> {
+  let existing = startAbs;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return path.join(await fs.realpath(existing), ...tail);
+    } catch {
+      const up = path.dirname(existing);
+      if (up === existing) { return startAbs; }
+      tail.unshift(path.basename(existing));
+      existing = up;
+    }
+  }
+}
+
+/**
  * True when writing or unlinking `relativePath` under the part directory would
  * land in a dot path once links are followed (P2): the deepest existing
  * ancestor of its parent, resolved, has a dot segment relative to the resolved
  * part directory. `startercode -> .private` and `startercode/alias ->
  * ../.private` both make `startercode/alias/key` hidden. Only the part-relative
  * portion is judged, so a part under `.course/a1` is not hidden by its own
- * location. A dangling link on the way is followed by its link text, so a
- * link to a dot path that does not exist yet is hidden too. A target
- * resolving outside the part is left to the confinement checks
+ * location. A dangling link on the way is followed by its link text, resolved
+ * against the link's real directory, so a link to a dot path that does not
+ * exist yet is hidden too. When that cannot be resolved (a cycle, an
+ * unexpected error), the deepest existing ancestor plus the lexical tail is
+ * judged instead: a failed resolution never by itself makes a path ordinary.
+ * A target resolving outside the part is left to the confinement checks
  * (`isPathConfinedToBase`); a missing base has nothing to follow.
  *
  * @param partBaseAbs - Absolute part directory
@@ -91,35 +145,17 @@ export async function resolvesToHiddenTarget(partBaseAbs: string, relativePath: 
   } catch {
     return false;
   }
-  // The parent, resolved where it exists, plus the lexical tail that does not
-  // exist yet (and so will be created as named).
-  let existing = path.dirname(path.resolve(partBaseAbs, relativePath));
-  const tail: string[] = [];
-  let parentReal: string;
-  // A dangling link (`alias -> ../.private/not-yet`) fails realpath like a
-  // missing component, but a write would follow it: mkdir creates its target.
-  // It is followed by hand (readlink, relative to its directory) instead of
-  // being kept as its lexical name, which would fail open (FW6).
-  let hops = 0;
-  for (;;) {
-    try {
-      parentReal = await fs.realpath(existing);
-      break;
-    } catch {
-      const target = await danglingLinkTarget(existing);
-      if (target !== undefined) {
-        // ELOOP's limit, so a cycle is judged like any other unresolved path.
-        if (++hops > MAX_LINK_HOPS) { return false; }
-        existing = path.resolve(path.dirname(existing), target);
-        continue;
-      }
-      const up = path.dirname(existing);
-      if (up === existing) { return false; }
-      tail.unshift(path.basename(existing));
-      existing = up;
-    }
+  // A write creates the parent directories: judge where the parent lands.
+  const parentAbs = path.dirname(path.resolve(partBaseAbs, relativePath));
+  let resolved: string;
+  try {
+    resolved = await followDanglingLinks(parentAbs);
+  } catch {
+    // Pre-FW6 walk-up: the realpath of the deepest existing ancestor plus the
+    // lexical tail. A cycle inside `startercode -> .private` is still hidden.
+    resolved = await walkUpRealpath(parentAbs);
   }
-  const rel = path.relative(baseReal, path.join(parentReal, ...tail));
+  const rel = path.relative(baseReal, resolved);
   if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
     return false;
   }

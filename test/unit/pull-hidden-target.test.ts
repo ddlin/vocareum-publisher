@@ -194,6 +194,30 @@ describe('resolvesToHiddenTarget', () => {
     expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'asn1'), 'startercode/a/key')).toBe(false);
   });
 
+  it('FW6: a dangling link resolves against its real directory, not its lexical one', async () => {
+    // startercode -> deep/.hidden/inner, and inner/alias -> ../y (dangling).
+    // The OS resolves ../y from the link's real parent: deep/.hidden/y.
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/deep/.hidden/inner'), { recursive: true });
+    await fs.symlink('deep/.hidden/inner', path.join(workspaceRoot, 'asn1/startercode'));
+    await fs.symlink('../y', path.join(workspaceRoot, 'asn1/deep/.hidden/inner/alias'));
+    expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'asn1'), 'startercode/alias/key')).toBe(true);
+  });
+
+  it('FW6: a link cycle inside a folder that resolves into a dot path is still hidden', async () => {
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/.private'), { recursive: true });
+    await fs.symlink('.private', path.join(workspaceRoot, 'asn1/startercode'));
+    await fs.symlink('b', path.join(workspaceRoot, 'asn1/.private/a'));
+    await fs.symlink('a', path.join(workspaceRoot, 'asn1/.private/b'));
+    expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'asn1'), 'startercode/a/key')).toBe(true);
+  });
+
+  it('FW6: an absolute dangling link target into a dot directory is hidden', async () => {
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/.private'), { recursive: true });
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/startercode'), { recursive: true });
+    await fs.symlink(path.join(workspaceRoot, 'asn1/.private/not-yet'), path.join(workspaceRoot, 'asn1/startercode/alias'));
+    expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'asn1'), 'startercode/alias/key')).toBe(true);
+  });
+
   it('is false when the part base does not exist', async () => {
     expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'nope'), 'startercode/a.txt')).toBe(false);
   });
