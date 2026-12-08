@@ -108,6 +108,8 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
 export class FakeVocareumTree {
   readonly root: FakeNode & { kind: 'dir' } = { kind: 'dir', children: new Map() };
   readonly log: LogEntry[] = [];
+  /** The query parameters of every zip start request, in order. */
+  readonly startParams: Record<string, unknown>[] = [];
   readonly jobs: FakeJob[] = [];
   readonly versions: Version[] = [];
   readonly opts: Required<FakeTreeOptions>;
@@ -257,7 +259,9 @@ export class FakeVocareumTree {
       const r = this.resolve(dir);
       if (r?.node.kind === 'file' && this.opts.fileListing === 'empty') { return ok(config, { files: [] }); }
       if (r === undefined || r.node.kind !== 'dir') { throw httpError(config, 400, `${dir} doesn't exist`); }
-      const names = [...r.node.children.entries()].filter(([name]) => !name.startsWith('.'));
+      // Dot names are listed only when the caller sends includeHidden=true.
+      const showDots = params.includeHidden === true;
+      const names = [...r.node.children.entries()].filter(([name]) => showDots || !name.startsWith('.'));
       const slice = names.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
       const files = this.opts.listedSizes
         ? slice.map(([name, n]) => ({ path: name, size: n.kind === 'file' ? (n.listedSize ?? n.data.length) : 0 }))
@@ -267,6 +271,7 @@ export class FakeVocareumTree {
     if (typeof params.dir === 'string') {
       const dir = params.dir;
       this.log.push({ t, kind: 'start', path: dir });
+      this.startParams.push({ ...params });
       const hit = this.intercept('start', dir, this.count(`start ${dir}`));
       if (hit instanceof Error) { throw hit; }
       if (hit !== undefined) { return ok(config, hit); }
