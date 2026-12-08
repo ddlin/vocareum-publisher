@@ -24,6 +24,7 @@ import { NonInteractivePrompter } from '../../src/core/services/context';
 import { planPush, executePush } from '../../src/core/services/push-service';
 import { semanticFingerprint } from '../../src/core/services/plan-fingerprint';
 import { createPartLayoutResolver } from '../../src/core/part-layout';
+import type { RootListing } from '../../src/core/course-architecture';
 
 const m = vi.hoisted(() => ({
   getCourse: vi.fn(),
@@ -69,6 +70,9 @@ let copied: boolean;
 /** Throws for a directory's read, when set. */
 let readFault: Partial<Record<DirectoryType, Error>>;
 let reads: Array<{ partId: string; dir: string; hidden: boolean; afterCopy: boolean }>;
+/** The new part's root listing (after the copy), or the error listing it throws. */
+let partRoot: RootListing | Error;
+let rootListings: Array<{ assignmentId: string; partId: string; afterCopy: boolean }>;
 let uploads: Array<{ partId: string; dir: string }>;
 
 async function writeFiles(rel: string, files: Record<string, string>): Promise<void> {
@@ -94,6 +98,8 @@ beforeEach(async () => {
   readFault = {};
   reads = [];
   uploads = [];
+  partRoot = { rawPages: [['resource/', 'work/']], complete: true };
+  rootListings = [];
   m.getCourse.mockResolvedValue({ id: 'c1', name: 'Course' });
   m.listAssignments.mockResolvedValue([]);
   m.listParts.mockResolvedValue([]);
@@ -135,9 +141,9 @@ afterEach(async () => {
 
 function makeConfig(
   dirs: DirectoryType[],
-  opts: { architecture?: 'elite' | 'container' | null; history?: PublishHistory } = {},
+  opts: { architecture?: 'elite' | 'container'; history?: PublishHistory } = {},
 ): Config {
-  const architecture = opts.architecture === undefined ? 'elite' : opts.architecture;
+  const architecture = opts.architecture ?? null;
   return {
     version: '1.0',
     vocareum: {
@@ -176,7 +182,11 @@ function context(config: Config, events: ServiceEvent[]) {
     events: { emit: (e: ServiceEvent) => { events.push(e); } },
     prompter: new NonInteractivePrompter(),
     client,
-    partLayouts: createPartLayoutResolver(async () => { throw new Error('no root listing expected'); }),
+    partLayouts: createPartLayoutResolver(async (assignmentId: string, partId: string) => {
+      rootListings.push({ assignmentId, partId, afterCopy: copied });
+      if (partRoot instanceof Error) { throw partRoot; }
+      return partRoot;
+    }),
   };
 }
 
@@ -221,6 +231,12 @@ describe('push: parts created from a template are checked for dot paths after th
     const blocked = run.events.find((e) => e.code === 'directory_blocked');
     expect(blocked?.level).toBe('error');
     expect(blocked?.message).toMatch(/^Not pushing lab1\/part1\/startercode: Vocareum holds dot-named files/);
+    expect(blocked?.message).not.toContain('--replace-hidden');
+    expect(blocked?.message).toMatch(/push again now that the part exists/);
+    // The read layout comes from the new part's own root, listed once after the copy
+    // (no vocareum.architecture configured); uploads keep the planned layout.
+    expect(run.plan.intent.assignments[0].parts[0].layoutSource).toBe('unproven');
+    expect(rootListings).toEqual([{ assignmentId: 'a1', partId: 'p1', afterCopy: true }]);
     expect(run.result.success).toBe(false);
     expect(run.result.failed).toEqual([expect.objectContaining({ type: 'file', id: key('startercode') })]);
 
@@ -270,17 +286,19 @@ describe('push: parts created from a template are checked for dot paths after th
     ]);
     expect(run.events.find((e) => e.code === 'directory_blocked')?.message)
       .toMatch(/could not finish checking Vocareum's copy for dot-named files \(.*500/);
+    expect(run.events.find((e) => e.code === 'directory_blocked')?.message).not.toContain('--replace-hidden');
     expect(run.result.success).toBe(false);
     expect(run.result.created).toEqual([{ type: 'assignment', id: 'a1', parts: ['p1'] }]);
     expect(run.history?.content_state ?? {}).not.toHaveProperty(key('startercode'));
   });
 
-  it('created part with an unproven layout (no vocareum.architecture) → every directory refused hidden-check-incomplete, no read, assignment created', async () => {
+  it('created part whose root listing fails after the copy → unproven: every directory refused hidden-check-incomplete, no read, assignment created', async () => {
     template = { startercode: { 'a.py': 'template' }, scripts: { 'run.sh': 'template' } };
+    partRoot = new Error('VOCAREUM-ERROR: heavy traffic');
     await writeFiles('lab1/part1', { 'startercode/a.py': 'mine', 'scripts/run.sh': 'mine' });
-    const run = await push(makeConfig(['startercode', 'scripts'], { architecture: null }));
+    const run = await push(makeConfig(['startercode', 'scripts']));
 
-    expect(run.plan.intent.assignments[0].parts[0].layoutSource).toBe('unproven');
+    expect(rootListings).toEqual([{ assignmentId: 'a1', partId: 'p1', afterCopy: true }]);
     expect(reads).toEqual([]);
     expect(uploads).toEqual([]);
     expect(blocks(run.events).map((b) => [b.directory, b.reason])).toEqual([
@@ -288,6 +306,30 @@ describe('push: parts created from a template are checked for dot paths after th
     ]);
     expect(run.result.created).toEqual([{ type: 'assignment', id: 'a1', parts: ['p1'] }]);
     expect(run.result.success).toBe(false);
+  });
+
+  it('created part: the root listing decides even with vocareum.architecture set; a directory the template lacks counts as empty', async () => {
+    template = { scripts: { 'run.sh': 'template' } };
+    m.downloadContent.mockImplementation(async (
+      _c: unknown, _course: string, _a: string, partId: string, dirs: DirectoryType[],
+      _arch: unknown, _source: unknown, options: { absentDirectories?: DirectoryType[] } = {},
+    ) => {
+      const out: FileMap = {};
+      for (const d of dirs) {
+        reads.push({ partId, dir: d, hidden: true, afterCopy: copied });
+        if (remote[d] === undefined) { options.absentDirectories?.push(d); continue; }
+        for (const [rel, body] of Object.entries(remote[d])) { out[`${d}/${rel}`] = Buffer.from(body); }
+      }
+      return out;
+    });
+    await writeFiles('lab1/part1', { 'startercode/a.py': 'mine', 'scripts/run.sh': 'mine' });
+    const run = await push(makeConfig(['startercode', 'scripts'], { architecture: 'elite' }));
+
+    expect(run.plan.intent.assignments[0].parts[0].layoutSource).toBe('config');
+    expect(rootListings).toEqual([{ assignmentId: 'a1', partId: 'p1', afterCopy: true }]);
+    expect(blocks(run.events)).toEqual([]);
+    expect(uploadedDirs()).toEqual(['p1/startercode', 'p1/scripts']);
+    expect(run.result.success).toBe(true);
   });
 
   it('created part: a template without dot paths passes and every directory uploads', async () => {

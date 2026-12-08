@@ -25,7 +25,9 @@ import type { HistorySettingChange, HistoryFileChange, HistoryRubricChange, Assi
 import type { PublishResult, ReconciliationPlan, PartAction, BlockedDirectory } from '../../types/state';
 import { screenExcludedDeletes } from '../excluded-deletes';
 import { reconcile, displayPlan, type LayoutReadArgs, type LayoutVerifyArgs } from '../reconciler';
-import { createPartLayoutResolver, emitLayoutUnproven, layoutDirectories } from '../part-layout';
+import {
+  createPartLayoutResolver, emitLayoutUnproven, type PartLayout, type PartLayoutResolver,
+} from '../part-layout';
 import { guardDirectoryForHidden } from '../hidden-guard';
 import { newZipPartState, type ZipPartState } from '../../api/zip-directory';
 import { readRemoteDirectory, verifyDirectory, type RemoteRead, type VerifyOutcome } from '../layout-verification';
@@ -232,8 +234,16 @@ export function blockedDirectoryMessage(
   partAction: Pick<PartAction, 'part' | 'asnlibRefusal'>,
   block: BlockedDirectory,
   pushExcludePatterns: string[],
+  options: {
+    /** The part was created in this run: `--replace-hidden` never applies to it (U7). */
+    createdThisRun?: boolean;
+  } = {},
 ): string {
   const dirKey = path.join(assignment.path, partAction.part.path, block.dir);
+  // A created part is checked again by the next push as an existing part
+  // (U1), where the usual ways out, the replace flag included, apply.
+  const pushAgain = 'This part was created by this push: push again now that the part exists, ' +
+    'and vocgit checks it as an existing part.';
   if (block.reason === 'container-asnlib') {
     // The reconciler names the evidence it saw; this fallback is the alias case.
     return partAction.asnlibRefusal ??
@@ -252,16 +262,18 @@ export function blockedDirectoryMessage(
       const rel = p.replace(/\/$/, '');
       return !rel.split('/').includes('.git') && !isExcluded(rel);
     });
-    const options: string[] = [];
+    const ways: string[] = [];
     if (copyable.length > 0) {
-      options.push(`copy ${copyable.length === paths.length ? 'them' : 'the ones not under .git/ or excluded'} ` +
+      ways.push(`copy ${copyable.length === paths.length ? 'them' : 'the ones not under .git/ or excluded'} ` +
         `into ${dirKey} in the repository`);
     }
-    options.push("remove them in Vocareum's web interface");
-    options.push(`push with \`--replace-hidden ${dirKey}\` to delete them on purpose`);
+    ways.push("remove them in Vocareum's web interface");
+    if (options.createdThisRun !== true) {
+      ways.push(`push with \`--replace-hidden ${dirKey}\` to delete them on purpose`);
+    }
     return `Not pushing ${dirKey}: Vocareum holds dot-named files that this push would not re-send, ` +
       `and uploading replaces the directory, so it would DELETE them:\n${list}\n` +
-      `To proceed: ${options.join('; or ')}.`;
+      `To proceed: ${ways.join('; or ')}.` + (options.createdThisRun === true ? ` ${pushAgain}` : '');
   }
   if (block.reason === 'hidden-check-incomplete') {
     const detail = block.detail ?? 'unknown';
@@ -281,8 +293,8 @@ export function blockedDirectoryMessage(
       advice = ' That limit cannot be raised: reduce or remove files in Vocareum, then retry.';
     }
     return `Not pushing ${dirKey}: vocgit could not finish checking Vocareum's copy for dot-named files ` +
-      `(${detail}), so it cannot tell whether uploading would delete any.${advice} ` +
-      `Or push with \`--replace-hidden ${dirKey}\` to replace the directory regardless.`;
+      `(${detail}), so it cannot tell whether uploading would delete any.${advice}` +
+      (options.createdThisRun === true ? ` ${pushAgain}` : '');
   }
   if (block.reason === 'layout-unverified') {
     // Texts from the spec's "Push → Messages"; `detail` is already sanitized.
@@ -847,6 +859,15 @@ export async function executePush(
   const lastHistory = plan.execution.lastHistory;
   const { workspaceRoot, configPath, events } = ctx;
   const abortOnError = req.abortOnError ?? false;
+  // The resolver planning used (it memoizes root listings), else a run-local
+  // one; only the after-creation guard lists, and only parts created here.
+  let runLayouts: PartLayoutResolver | undefined = ctx.partLayouts;
+  const executionLayouts = (): PartLayoutResolver => {
+    runLayouts ??= createPartLayoutResolver(
+      (a, p) => listDirectoryBounded(ctx.client, workingConfig.vocareum.course_id, a, p, '/', { remaining: 1000 }),
+    );
+    return runLayouts;
+  };
 
   // Dry run
   if (req.dryRun === true) {
@@ -1600,6 +1621,12 @@ export async function executePush(
         // One zip state per part for the after-creation guard's reads, which
         // run one at a time (as planning shares one per existing part).
         let createdZipState: ZipPartState | undefined;
+        // The layout the after-creation guard reads with, resolved once per
+        // created part from the new part's own root, whatever
+        // vocareum.architecture says: only a proven layout lets a directory
+        // the template lacks count as empty, and the labtype guess is never
+        // a read path. Uploads keep the planned layout.
+        let createdReadLayout: Promise<PartLayout> | undefined;
         for (const dir of contentDirectories) {
           // Defence in depth: the planner never plans a directory it blocked,
           // whatever the reason. The block pass above already reported it with
@@ -1637,7 +1664,14 @@ export async function executePush(
               key: markedKey,
               pushExcludePatterns: publishExcludePatterns(workingConfig),
               read: async (): Promise<RemoteRead | 'unproven'> => {
-                if (partIntent.layoutSource === 'unproven') { return 'unproven'; }
+                createdReadLayout ??= executionLayouts().resolve({
+                  labtype: partAction.part.settings?.labtype,
+                  assignmentId: uploadAssignmentId,
+                  partId,
+                  label: path.join(action.assignment.path, partAction.part.path),
+                });
+                const layout = await createdReadLayout;
+                if (layout.source !== 'part') { return 'unproven'; }
                 createdZipState ??= newZipPartState();
                 return readRemoteDirectory({
                   client: ctx.client,
@@ -1645,11 +1679,7 @@ export async function executePush(
                   assignmentId: uploadAssignmentId,
                   partId,
                   dir,
-                  layout: {
-                    source: partIntent.layoutSource,
-                    architecture: partIntent.apiArchitecture,
-                    defaultDirectories: layoutDirectories(partIntent.apiArchitecture),
-                  },
+                  layout,
                   zipState: createdZipState,
                   timeoutMs: resolveZipTimeoutMs(),
                   events,
@@ -1660,7 +1690,9 @@ export async function executePush(
               const block: BlockedDirectory = outcome.reason === 'hidden-files'
                 ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count }
                 : { dir, reason: 'hidden-check-incomplete', detail: outcome.detail };
-              const message = blockedDirectoryMessage(action.assignment, partAction, block, publishExcludePatterns(workingConfig));
+              const message = blockedDirectoryMessage(
+                action.assignment, partAction, block, publishExcludePatterns(workingConfig), { createdThisRun: true },
+              );
               events.emit({
                 level: 'error',
                 code: 'directory_blocked',
@@ -1669,10 +1701,11 @@ export async function executePush(
               });
               result.failed.push({ type: 'file', id: markedKey, error: message });
               result.success = false;
-              // Nothing was uploaded: no value describes Vocareum's copy of
-              // this new part, so none is kept. A value retained from an
-              // older history must not stop the next push from planning
-              // (and guarding) it again.
+              // Spec U7 "no stored value": deleted, not marked push-incomplete
+              // as a refused asnlib is, since no value describes the new part's
+              // copy. Nothing was uploaded, and a value retained from an older
+              // history must not stop the next push from planning (and
+              // guarding) it again.
               delete result.contentState[markedKey];
               delete result.contentSource[markedKey];
               if (abortOnError) { shouldAbort = true; break assignmentLoop; }

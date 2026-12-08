@@ -102,6 +102,13 @@ const NO_PART_MESSAGE =
 
 interface RootRequest { url: string; page: number }
 let rootRequests: RootRequest[] = [];
+/**
+ * Root listings made after this push's copyAssignment: the hidden-files guard
+ * listing the part it just created (U7). Kept apart so `rootRequests` stays
+ * the asnlib guard's planning evidence.
+ */
+let createdRootRequests: RootRequest[] = [];
+let copiesBeforePush = 0;
 let otherRequests: string[] = [];
 /** Body for each page of the root listing; returning [] ends it. */
 let rootBody: (url: string, page: number) => unknown = pagesOf(CONTAINER);
@@ -117,7 +124,7 @@ const client = {
   request: vi.fn(async (cfg: { url: string; params?: { dir?: string; page?: number } }) => {
     if (cfg.params?.dir === '/') {
       const page = cfg.params.page ?? 0;
-      rootRequests.push({ url: cfg.url, page });
+      (m.copyAssignment.mock.calls.length > copiesBeforePush ? createdRootRequests : rootRequests).push({ url: cfg.url, page });
       return rootBody(cfg.url, page);
     }
     if (answerListings && typeof cfg.params?.dir === 'string') {
@@ -150,6 +157,7 @@ beforeEach(async () => {
   root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vocgit-asnlib-guard-')));
   await fs.writeFile(path.join(root, 'vocareum.yaml'), 'placeholder: true\n');
   rootRequests = [];
+  createdRootRequests = [];
   otherRequests = [];
   answerListings = false;
   listingDirs = [];
@@ -254,6 +262,7 @@ interface Run {
 }
 
 async function push(config: Config, req: PushRequest = {}, tamper?: (plan: PushPlan) => void): Promise<Run> {
+  copiesBeforePush = m.copyAssignment.mock.calls.length;
   const events: ServiceEvent[] = [];
   const ctx = {
     persistedConfig: config,
@@ -481,12 +490,13 @@ describe('S34: create path', () => {
     remoteFrom(labs);
     const history = await historyFor([labs[0]]);
     rootBody = pagesOf(CONTAINER);
-    // A configured architecture: the created part's layout is then known, so
-    // the after-creation hidden-files read (U7) runs instead of refusing.
-    const run = await push(makeConfig(labs, history, { template_assignment_id: 'tmpl-9', architecture: 'container' }));
+    const run = await push(makeConfig(labs, history, { template_assignment_id: 'tmpl-9' }));
 
     expect(rootRequests.filter((r) => r.page === 0).map((r) => r.url))
       .toEqual([`/courses/${COURSE}/assignments/a1/parts/p1/files`]);
+    // The hidden-files guard lists the created part once, after the copy (U7).
+    expect(createdRootRequests.filter((r) => r.page === 0).map((r) => r.url))
+      .toEqual([`/courses/${COURSE}/assignments/a2/parts/p2/files`]);
     // intent[0] is lab1 (an assignment-level update with no part work); lab2 is the create.
     expect(part(run.plan, 1).blockedDirectories).toEqual([{ dir: 'asnlib', reason: 'container-asnlib' }]);
     expect(uploads).toEqual([{ partId: 'p2', dir: 'startercode' }]);
@@ -500,7 +510,7 @@ describe('S34: create path', () => {
     const labs = await createWorld();
     remoteFrom(labs);
     rootBody = pagesOf(ELITE);
-    const run = await push(makeConfig(labs, await historyFor([labs[0]]), { architecture: 'elite' }));
+    const run = await push(makeConfig(labs, await historyFor([labs[0]])));
     expect(part(run.plan, 1).blockedDirectories).toBeUndefined();
     expect(uploads).toEqual([{ partId: 'p2', dir: 'startercode' }, { partId: 'p2', dir: 'asnlib' }]);
     expect(run.result.success).toBe(true);
@@ -515,6 +525,10 @@ describe('S34: create path', () => {
     } as Partial<Config['vocareum']>);
     await push(config);
     expect(rootRequests.length).toBeGreaterThan(0);
+    // The created part (destination course) is listed after the copy; the template never is.
+    for (const r of createdRootRequests) {
+      expect(r.url).toBe(`/courses/${COURSE}/assignments/a2/parts/p2/files`);
+    }
     for (const r of rootRequests) {
       expect(r.url).toBe(`/courses/${COURSE}/assignments/a1/parts/p1/files`);
       expect(r.url).not.toContain('tmpl-9');
@@ -539,14 +553,16 @@ describe('S34: create path', () => {
     m.copyAssignment.mockResolvedValue({ assignment_id: 'a1', parts: [{ part_id: 'p1', seqnum: '0' }] });
     const fresh: Lab[] = [{ path: 'lab1', assignmentId: null, partId: null, template: 'tmpl-9' }];
     remoteFrom(fresh);
-    // Configured so the created part's after-creation read (U7) can run.
-    const first = await push(makeConfig(fresh, undefined, { architecture: 'elite' }));
+    const first = await push(makeConfig(fresh));
     return { labs: [{ path: 'lab1', assignmentId: 'a1', partId: 'p1' }], first };
   }
 
   it('S34 / create first: no configured part: refused with the no-part message, marker written, no root listed', async () => {
     const { first } = await firstPushWorld();
+    // Planning lists no root; only the hidden-files guard lists the new part after the copy (U7).
     expect(rootRequests).toEqual([]);
+    expect(createdRootRequests.filter((r) => r.page === 0).map((r) => r.url))
+      .toEqual([`/courses/${COURSE}/assignments/a1/parts/p1/files`]);
     expect(asnlibUploads()).toEqual([]);
     expect(uploads).toEqual([{ partId: 'p1', dir: 'startercode' }]);
     const [blocked] = blockedEvents(first.events);
@@ -986,10 +1002,7 @@ describe('--sync-deletes with a refused asnlib (Container course)', () => {
     remoteFrom(labs);
     rootBody = pagesOf(CONTAINER);
     answerListings = true;
-    const run = await push(
-      makeConfig(labs, await historyFor([labs[0]]), { template_assignment_id: 'tmpl-9', architecture: 'container' }),
-      { syncDeletes: true },
-    );
+    const run = await push(makeConfig(labs, await historyFor([labs[0]]), { template_assignment_id: 'tmpl-9' }), { syncDeletes: true });
 
     expect(part(run.plan, 1).blockedDirectories).toEqual([{ dir: 'asnlib', reason: 'container-asnlib' }]);
     expect(part(run.plan, 1).reconcileDeleteDirectories).toEqual(['startercode']);

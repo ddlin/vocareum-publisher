@@ -89,4 +89,27 @@ describe('hidden-files refusal messages (U6)', () => {
     expect(msg).toContain('Retry, or fix the cause named above');
     expect(msg).not.toContain('VOCAREUM_MAX_DOWNLOAD_FILES');
   });
+
+  it('C1: the hidden-check-incomplete message never offers --replace-hidden', () => {
+    expect(incomplete('listing failed: boom')).not.toContain('--replace-hidden');
+    expect(incomplete('budget')).not.toContain('--replace-hidden');
+  });
+
+  it('U7: for a part created in this run, neither message offers --replace-hidden; both say to push again', () => {
+    const files = blockedDirectoryMessage(
+      assignment, partAction,
+      { dir: 'startercode', reason: 'hidden-files', paths: ['.jupyter/'], count: 1 }, [],
+      { createdThisRun: true },
+    );
+    expect(files).toContain('.jupyter/');
+    expect(files).not.toContain('--replace-hidden');
+    expect(files).toMatch(/push again now that the part exists/);
+    const inc = blockedDirectoryMessage(
+      assignment, partAction,
+      { dir: 'startercode', reason: 'hidden-check-incomplete', detail: 'listing failed: boom' }, [],
+      { createdThisRun: true },
+    );
+    expect(inc).not.toContain('--replace-hidden');
+    expect(inc).toMatch(/push again now that the part exists/);
+  });
 });
