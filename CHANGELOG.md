@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Dot-named files guard on push.** Before a directory is uploaded (its first
+  chunk clears the directory), push reads Vocareum's copy including dot-named
+  files and refuses the directory if it holds dot paths the upload would delete.
+  This is a new refusal: `directory_blocked` (exit 6, `partial`) with reasons
+  `hidden-files` (lists the paths) and `hidden-check-incomplete` (the read could
+  not finish). It runs for every uploading directory, trusted or not, and costs
+  one zip read per uploaded directory. See "Push and dot-named files" in the README.
+- **`--replace-hidden <dirs>`** allows push to delete the remote dot paths of the
+  named directories (`<assignment>/<part>/<dir>`, or a bare directory name for
+  every part). Interactive runs confirm; non-interactive, `--json` and CI accept.
+  A value matching no planned directory on an existing part exits 2. It never
+  applies to `hidden-check-incomplete` or to a part created in the same run.
+- **`symlink_skipped` reason `hidden_target`**: pull skipped a write or unlink
+  that would go through a link into a dot-named path. The directory stays
+  unsynced (import marks `incomplete-pull`; a content pull keeps the old hash),
+  the run exits 6, and `pull --json` `applied` gains `filesNotWritten`.
+- Parts created from a template in a push: vocgit lists the new part's root once
+  to learn its layout, then checks each directory for template dotfiles before
+  uploading. A refusal there asks you to push again.
+
+### Changed
+- An `unproven` layout now refuses every changed directory of that part with
+  `hidden-check-incomplete`; before, directories that were already trusted
+  uploaded. A directory with nothing to upload is not checked.
+- Dot-named files are now visible to the verification read, so a dotfile kept in
+  Git no longer makes verification refuse a directory.
+
+### Fixed
+- **W1.** Verification could not see dot-named files, so a remote-only dotfile
+  verified and `reset: 1` deleted it.
+- **W2.** Push skipped the remote read for a trusted directory, a new directory
+  key or an assignment with no history, so `reset: 1` deleted remote dotfiles
+  unchecked.
+- **W3.** Pull deleted a local dotfile kept in Git (the remote read lacked it, so
+  drift planned it as deleted). Pull now never writes, overwrites or deletes
+  dot-named local files.
+
+### Upgrade note
+Versions up to 1.7.0 still have W1-W3. Pin every CI writer (`uses:` and any
+`npm install`) to this version, so an older vocgit does not delete remote
+dot-named files.
+
 ## [1.7.0] — 2026-12-03
 
 ### Added

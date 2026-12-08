@@ -411,6 +411,24 @@ A directory push replaces the whole remote directory (its first upload clears it
 
 Vocareum sets every uploaded file to mode 0770; permissions in your repository are not transmitted.
 
+### Push and dot-named files
+
+Uploading a directory clears it on Vocareum first (`reset: 1`), and that deletes dot-named files (`.env`, `.git/`, `.jupyter/`, ...). vocgit's pushes never re-send what your repository lacks, so before it uploads a directory it reads Vocareum's copy, dot paths included, and **refuses the directory** if Vocareum holds a dot path that the upload would not replace with a regular file from your repository. The run reports `partial` (exit 6) and other directories still go. This applies to every directory that would upload, trusted or not, including `--force-all`; a directory with nothing to upload is not checked.
+
+The refusal lists the paths (`directory_blocked`, reason `hidden-files`) and offers three ways out:
+
+- Copy the files into the directory in your repository (a dot path in Git is uploaded and replaces the remote one). Files under `.git/`, or matching `exclude_patterns`, are never uploaded, so copying them does not help.
+- Remove them in Vocareum's web interface.
+- Push with `--replace-hidden <assignment>/<part>/<dir>` (the key the refusal prints) to delete them on purpose. A bare directory name (`--replace-hidden startercode`) applies to that directory in every part; the option is repeatable and comma-separated. Interactive runs list the paths and ask first; `--non-interactive`, `--json` and CI accept it as given. A value that matches no directory this push plans on an existing part exits 2.
+
+`--replace-hidden` does not apply to a check that could not finish. If vocgit cannot read Vocareum's copy completely (`directory_blocked`, reason `hidden-check-incomplete`), it cannot know whether dot paths exist, so it refuses regardless. The message names the cause; raise `VOCAREUM_MAX_DOWNLOAD_FILES` only when too many files is the cause (the 500 MiB total byte limit cannot be raised), or retry later. A part whose layout is `unproven` refuses every changed directory this way.
+
+The cost is one zip read of Vocareum's copy per directory that uploads (this does not depend on `VOCAREUM_PULL_ZIP`).
+
+**Parts created from a template in this push.** The template copy can carry dotfiles of its own. After the copy, vocgit lists the new part's root once to learn its layout, then runs the same check on each directory before uploading. A refusal there asks you to push again now that the part exists; `--replace-hidden` does not apply to a part created in the same run.
+
+With `--abort-on-error` (or `publish_options.abort_on_error`), a refusal stops the rest of that assignment instead of letting other directories go.
+
 ### Pull Command
 
 The `pull` command helps you manage assignment sync issues:
@@ -476,6 +494,8 @@ leaves it untouched until a complete pull replaces the marker. `vocgit status`
 lists such directories, and `status --json` reports them as `error`. If a
 remote file still cannot be written locally (for example because the local path
 is a symlink), the marker stays and the pull exits 6 until that is resolved.
+
+**Pull never touches dot-named files.** It does not write, overwrite or delete any local file or directory whose path has a dot-named segment (`.env`, `.git/`, `.gitkeep`), because Vocareum's file listing does not report them reliably and a local copy kept in Git must survive. A write or unlink that would reach a dot path through a symlink is skipped too (`symlink_skipped`, reason `hidden_target`). A file skipped that way leaves its directory unsynced: an import marks it `incomplete-pull`, a content pull keeps the old stored hash and prints `Not written:`, and the run exits 6. `pull --json` reports the count as `applied.filesNotWritten`.
 
 To complete an incomplete import once the cause is fixed (for example after
 raising `VOCAREUM_MAX_DOWNLOAD_FILES`), use content drift. The assignment is
@@ -1052,7 +1072,7 @@ site disagrees with it:
 | `part_settings_fallback` | warn | part settings were written with some fields dropped (a safer payload) |
 | `part_settings_rejected` | error | every fallback level was rejected; no part settings were written |
 | `unknown_settings` | warn | Vocareum returned settings fields vocgit does not model (kept in `_unknown_settings`) |
-| `symlink_skipped` | warn | pull skipped a file because its local path is a symlink or would land outside the part |
+| `symlink_skipped` | warn | pull skipped a file because its local path is a symlink or would land outside the part, or (reason `hidden_target`) because writing it would go through a link into a dot-named path |
 | `insecure_base_url` | warn | a non-standard or non-HTTPS API base URL is in use |
 | `auto_commit_failed` | warn | `--auto-commit` could not commit `vocareum.yaml` |
 | `rubric_read_failed` | error | rubrics could not be read |
@@ -1069,7 +1089,7 @@ Pull and push also report these, with structured `data`:
 | `directory_outside_layout` | warn | `path`, `directory`, `architecture` | Pull: Vocareum reports a configured directory absent, and the part's own layout does not have it (for example `docs` on an Elite part). The directory was not read |
 | `exclude_pattern_names_directory` | warn | `pattern`, `directory`, `suggestion` | An `exclude_patterns` entry starts with, or is, a synced directory name. `suggestion` is the pattern to write instead, or `null` when the entry is only the directory name |
 
-`directory_blocked` reasons: `incomplete-pull` (the last pull could not download every file, so uploading would delete them on Vocareum), `container-asnlib` (see "Push and `asnlib`") and `layout-unverified` (the directory's stored hash could not be shown to describe Vocareum's copy; see "Layout check after upgrading").
+`directory_blocked` reasons: `incomplete-pull` (the last pull could not download every file, so uploading would delete them on Vocareum), `container-asnlib` (see "Push and `asnlib`") and `layout-unverified` (the directory's stored hash could not be shown to describe Vocareum's copy; see "Layout check after upgrading"), `hidden-files` (Vocareum holds dot-named files the upload would delete) and `hidden-check-incomplete` (the check for them could not finish); see "Push and dot-named files".
 
 `zip_not_used` reasons:
 
@@ -1174,10 +1194,6 @@ unread, so a pull that older versions reported as success can now report
 
 Known limits of the check:
 
-- Files whose names start with `.` are not visible to vocgit on Vocareum, so it
-  cannot compare them, and a push's `reset: 1` removes any that your repository
-  lacks. A local dot-named file in Git (not excluded by `exclude_patterns`) makes
-  the check refuse the directory.
 - The check can refuse a directory whose bytes match. Examples: two directories
   of one part whose zip archives are identical (the second is refused until the
   first has uploaded), a path nested deeper than the download limit (10), a
