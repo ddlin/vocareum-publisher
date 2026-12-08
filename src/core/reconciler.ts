@@ -25,8 +25,9 @@ import { listDirectoryBounded } from '../api/content';
 import { ROOT_LISTING_FAILED } from './course-architecture';
 import { createPartLayoutResolver, type PartLayout, type PartLayoutResolver } from './part-layout';
 import { isContentHash, isTrusted, sourceOf } from './provenance';
-import type { VerifyDirectoryArgs, VerifyOutcome } from './layout-verification';
-import { newZipPartState } from '../api/zip-directory';
+import type { RemoteRead, RemoteReadArgs, VerifyDirectoryArgs, VerifyOutcome } from './layout-verification';
+import { checkHiddenFiles, uploadMapPaths, type HiddenGuardOutcome } from './hidden-guard';
+import { newZipPartState, type ZipPartState } from '../api/zip-directory';
 import { calculateDirectoryHash } from '../utils/files';
 import { getCourse } from '../api/courses';
 import { listAssignments, getAssignment } from '../api/assignments';
@@ -163,11 +164,18 @@ export type LayoutVerifyArgs = Omit<
   VerifyDirectoryArgs, 'client' | 'courseId' | 'events' | 'timeoutMs' | 'pushExcludePatterns'
 >;
 
-/** Push planning's per-part layout resolution and verification of untrusted directories. */
+/** What push planning's hidden-files guard passes to `readRemote`; the caller binds the rest. */
+export type LayoutReadArgs = Omit<RemoteReadArgs, 'client' | 'courseId' | 'events' | 'timeoutMs'>;
+
+/** Push planning's per-part layout resolution, verification of untrusted directories and hidden-files guard. */
 export interface LayoutCheck {
   resolver: PartLayoutResolver;
   /** `verifyDirectory` bound to the client, course, events, zip timeout and push exclude patterns. */
   verify: (args: LayoutVerifyArgs) => Promise<VerifyOutcome>;
+  /** `readRemoteDirectory` bound to the client, course, events and zip timeout (spec U3). */
+  readRemote: (args: LayoutReadArgs) => Promise<RemoteRead>;
+  /** `publishExcludePatterns(config)`: what the upload map leaves out (spec U2). */
+  pushExcludePatterns: string[];
 }
 
 /** A part of the destination course whose root can be listed. */
@@ -285,6 +293,10 @@ async function gateUntrustedDirectories(args: {
   asnlibRefused: () => Promise<boolean>;
   /** Filled with every local hash the gate takes, for change detection to reuse. */
   localHashes: Map<DirectoryType, string>;
+  /** The part's one zip state, shared with the hidden-files guard's reads. */
+  zipState: ZipPartState;
+  /** Filled with the remote paths of each directory that verified, so the guard does not read it again (H8). */
+  remoteReads: Map<DirectoryType, string[]>;
 }): Promise<Map<DirectoryType, BlockedDirectory>> {
   const refused = new Map<DirectoryType, BlockedDirectory>();
   const refuse = (dir: DirectoryType, check: NonNullable<BlockedDirectory['check']>, detail: string): void => {
@@ -292,7 +304,7 @@ async function gateUntrustedDirectories(args: {
   };
   const state = args.history?.content_state;
   if (state === undefined) { return refused; }
-  const zipState = newZipPartState();
+  const zipState = args.zipState;
   for (const dir of args.dirs) {
     const key = path.join(args.assignmentPath, args.partPath, dir);
     // Own keys only: a hand-edited `__proto__` must not read as a stored value.
@@ -322,10 +334,88 @@ async function gateUntrustedDirectories(args: {
           reason: sanitizeLogString(error instanceof Error ? error.message : String(error)),
         };
       }
-      if (!outcome.verified) { refuse(dir, outcome.check, outcome.reason); }
+      if (outcome.verified) {
+        args.remoteReads.set(dir, outcome.remotePaths);
+      } else {
+        refuse(dir, outcome.check, outcome.reason);
+      }
     }
   }
   return refused;
+}
+
+/**
+ * The hidden-files guard for an existing part (spec U1, U3, U4): every
+ * directory planned for upload is checked against Vocareum's dot paths, since
+ * the upload's `reset: 1` deletes any the upload does not re-send. A refused
+ * directory leaves `changedDirs` and `dirHashes` (nothing may read it as
+ * uploadable) and becomes a `hidden-files` or `hidden-check-incomplete` block.
+ *
+ * Reads run one at a time over the part's zip state; a directory the gate
+ * already verified reuses that read. Never throws: any failure refuses only
+ * its own directory, and planning goes on.
+ *
+ * @returns the directories still planned for upload
+ */
+async function guardHiddenFiles(args: {
+  check: LayoutCheck;
+  layout: PartLayout;
+  changedDirs: DirectoryType[];
+  dirHashes: Record<string, string>;
+  blocked: BlockedDirectory[];
+  remoteReads: Map<DirectoryType, string[]>;
+  zipState: ZipPartState;
+  assignmentId: string;
+  partId: string;
+  baseDir: string;
+  assignmentPath: string;
+  partPath: string;
+}): Promise<DirectoryType[]> {
+  const kept: DirectoryType[] = [];
+  for (const dir of args.changedDirs) {
+    let outcome: HiddenGuardOutcome;
+    try {
+      const key = path.join(args.assignmentPath, args.partPath, dir);
+      await assertConfinedToWorkspace(args.baseDir, key);
+      const dirAbs = path.resolve(args.baseDir, key);
+      const upload = await uploadMapPaths(dirAbs, args.check.pushExcludePatterns);
+      if (upload.size === 0) {
+        // The uploader sends nothing for an empty map (no `reset: 1`), so
+        // nothing on Vocareum can be deleted: no read, no refusal.
+        kept.push(dir);
+        continue;
+      }
+      let remote: RemoteRead | 'unproven';
+      const reused = args.remoteReads.get(dir);
+      if (args.layout.source === 'unproven') {
+        remote = 'unproven';
+      } else if (reused !== undefined) {
+        // The guard reads only the keys; the bytes were already checked.
+        remote = { ok: true, files: Object.fromEntries(reused.map((p) => [p, Buffer.alloc(0)])) };
+      } else {
+        remote = await args.check.readRemote({
+          assignmentId: args.assignmentId, partId: args.partId, dir, layout: args.layout, zipState: args.zipState,
+        });
+      }
+      outcome = await checkHiddenFiles({ remote, dirAbs, pushExcludePatterns: args.check.pushExcludePatterns, upload });
+    } catch (error) {
+      // A missing or unreadable local tree, or a throw out of an injected
+      // read: this directory cannot be proven safe, the rest plan on.
+      outcome = {
+        ok: false, reason: 'hidden-check-incomplete',
+        detail: sanitizeLogString(error instanceof Error ? error.message : String(error)),
+      };
+    }
+    if (outcome.ok) {
+      kept.push(dir);
+      continue;
+    }
+    delete args.dirHashes[dir];
+    args.blocked.push(outcome.reason === 'hidden-files'
+      ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count }
+      : { dir, reason: 'hidden-check-incomplete', detail: outcome.detail });
+  }
+  return kept;
 }
 
 /**
@@ -611,6 +701,10 @@ export async function reconcile(
           let layout: PartLayout | undefined;
           let refused = new Map<DirectoryType, BlockedDirectory>();
           const gateHashes = new Map<DirectoryType, string>();
+          // One zip state per part, shared by the gate and the guard (their
+          // reads run one at a time, so a quarantine governs the rest).
+          const zipState = newZipPartState();
+          const remoteReads = new Map<DirectoryType, string[]>();
           if (layoutCheck !== undefined) {
             layout = await layoutCheck.resolver.resolve({
               configArchitecture: config.vocareum.architecture,
@@ -634,6 +728,8 @@ export async function reconcile(
               asnlibRefused: async () => guard !== undefined &&
                 (await asnlibRefusal(guard, guardEvidence(), asnlibKey)) !== undefined,
               localHashes: gateHashes,
+              zipState,
+              remoteReads,
             });
           }
 
@@ -652,13 +748,30 @@ export async function reconcile(
           const dirHashes = detected.hashes;
           // Each block keeps its own reason.
           const blockedDirs: BlockedDirectory[] = [...detected.blockedDirs];
-          const { changedDirs, refusal: asnlibRefusalMessage } = await guardAsnlib(
+          const { changedDirs: guardedDirs, refusal: asnlibRefusalMessage } = await guardAsnlib(
             guard,
             detected.changedDirs,
             blockedDirs,
             guardEvidence,
             asnlibKey,
           );
+          // Last, on what would really upload: a directory refused above is never read.
+          const changedDirs = layoutCheck !== undefined && layout !== undefined
+            ? await guardHiddenFiles({
+              check: layoutCheck,
+              layout,
+              changedDirs: guardedDirs,
+              dirHashes,
+              blocked: blockedDirs,
+              remoteReads,
+              zipState,
+              assignmentId: remoteAssignmentId,
+              partId: uploadPartId,
+              baseDir,
+              assignmentPath: configAssignment.path,
+              partPath: configPart.path,
+            })
+            : guardedDirs;
           const layoutFields = layout !== undefined
             ? { apiArchitecture: layout.architecture, layoutSource: layout.source }
             : {};

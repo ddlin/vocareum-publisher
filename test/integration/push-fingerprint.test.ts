@@ -46,6 +46,16 @@ vi.mock('../../src/utils/files', async () => ({
   compileExcludedSubtreeMatcher: (await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')).compileExcludedSubtreeMatcher,
 }));
 
+// ── hidden-files guard read ───────────────────────────────────────────────────
+// Push planning reads each planned directory for dot paths (spec U1). These
+// tests are about the fingerprint and the delete set, so Vocareum's copy reads
+// as empty, off the recorder's queue: the recorded call sequences stay the
+// delete listings alone. push-hidden-guard.test.ts covers the guard.
+vi.mock('../../src/core/layout-verification', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/layout-verification')>()),
+  readRemoteDirectory: vi.fn(async () => ({ ok: true, files: {} })),
+}));
+
 // ── RecordingClient + VocareumClient mock ─────────────────────────────────────
 import { RecordingClient } from '../helpers/recording-client';
 

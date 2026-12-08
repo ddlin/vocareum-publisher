@@ -24,9 +24,9 @@ import type {
 import type { HistorySettingChange, HistoryFileChange, HistoryRubricChange, AssignmentSettings } from '../../types/config';
 import type { PublishResult, ReconciliationPlan, PartAction, BlockedDirectory } from '../../types/state';
 import { screenExcludedDeletes } from '../excluded-deletes';
-import { reconcile, displayPlan, type LayoutVerifyArgs } from '../reconciler';
+import { reconcile, displayPlan, type LayoutReadArgs, type LayoutVerifyArgs } from '../reconciler';
 import { createPartLayoutResolver, emitLayoutUnproven } from '../part-layout';
-import { verifyDirectory, type VerifyOutcome } from '../layout-verification';
+import { readRemoteDirectory, verifyDirectory, type RemoteRead, type VerifyOutcome } from '../layout-verification';
 import { resolveZipTimeoutMs } from '../../utils/zip-switches';
 import { warnEvent } from '../diagnostics';
 import { isTrusted, sourceOf } from '../provenance';
@@ -427,6 +427,11 @@ export async function planPush(
     ...args, client: ctx.client, courseId, events, timeoutMs: zipTimeoutMs, pushExcludePatterns,
   });
 
+  // The hidden-files guard reads exactly as verification does (spec U3).
+  const readRemote = (args: LayoutReadArgs): Promise<RemoteRead> => readRemoteDirectory({
+    ...args, client: ctx.client, courseId, events, timeoutMs: zipTimeoutMs,
+  });
+
   const reconPlan = await reconcile(workingConfig, ctx.client, lastHistory, {
     forceAll: req.forceAll,
     onMissingId: req.onMissingId,
@@ -436,7 +441,7 @@ export async function planPush(
     // Unfiltered: a created assignment's evidence is the first configured part
     // of the whole course, even when --assignment selects only the new one.
     asnlibGuard: { courseAssignments: effectiveConfig.assignments },
-    layoutCheck: { resolver, verify },
+    layoutCheck: { resolver, verify, readRemote, pushExcludePatterns },
   });
   emitLayoutUnproven(events, resolver);
 

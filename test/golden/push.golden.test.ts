@@ -261,6 +261,9 @@ describe('golden: push', () => {
     // Part root listing (push planning resolves each part's layout): Container.
     recorder.enqueue(['resource/', 'voc/', 'work/']);
     recorder.enqueue([]);
+    // The hidden-files guard reads startercode before its upload (spec U1):
+    // an empty listing, so no dot paths and no zip job.
+    recorder.enqueue([]);
     // 7. POST rubrics (execute — creates "Criterion B")
     recorder.enqueue(rubricsPostResponse);
     // 8. PUT rubrics (execute — updates "Criterion A")
@@ -292,6 +295,9 @@ describe('golden: push', () => {
     // Part root listing (push planning resolves each part's layout): Container.
     recorder.enqueue(['resource/', 'voc/', 'work/']);
     recorder.enqueue([]);
+    // The hidden-files guard reads startercode before its upload (spec U1):
+    // an empty listing, so no dot paths and no zip job.
+    recorder.enqueue([]);
 
     await publishCommand({ ...CMD_OPTS });
 
@@ -313,6 +319,9 @@ describe('golden: push', () => {
     recorder.enqueue(rubricsListResponse);
     // Part root listing (push planning resolves each part's layout): Container.
     recorder.enqueue(['resource/', 'voc/', 'work/']);
+    recorder.enqueue([]);
+    // The hidden-files guard reads startercode before its upload (spec U1):
+    // an empty listing, so no dot paths and no zip job.
     recorder.enqueue([]);
     recorder.enqueue(rubricsPostResponse);
     recorder.enqueue(rubricsPutResponse);

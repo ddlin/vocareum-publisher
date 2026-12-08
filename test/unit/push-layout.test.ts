@@ -6,7 +6,7 @@
  *
  * The real reconcile -> planPush -> executePush path and the real uploader run
  * against a workspace on disk. Only the API modules and git are faked:
- * `uploadContent`, `downloadContent` (the verification read), `listFiles` and
+ * `uploadContent`, `downloadContent` (the verification and hidden-files guard read), `listFiles` and
  * `probeRemoteDirectory` are spies, and the root listing goes through a
  * resolver over a fake lister.
  */
@@ -239,12 +239,15 @@ function next(config: Config, run: Run): Config {
 
 const uploadedDirs = (): string[] => uploads.map((u) => u.dir);
 const blocked = (events: ServiceEvent[]): ServiceEvent[] => events.filter((e) => e.code === 'directory_blocked');
+/** Verification's own info lines; the hidden-files guard's read emits none. */
+const verifications = (events: ServiceEvent[]): ServiceEvent[] =>
+  events.filter((e) => typeof e.message === 'string' && e.message.startsWith("Checking Vocareum's copy"));
 const intentPart = (plan: PushPlan) => plan.intent.assignments[0].parts[0];
 
 // ── update path ───────────────────────────────────────────────────────────────
 
 describe('push execution: verified, refused and trusted directories', () => {
-  it('S15: legacy hash equal to remote, scripts edited → verified, uploaded, content_source[key] = push; a second push of another change → no downloadContent call', async () => {
+  it('S15: legacy hash equal to remote, scripts edited → verified, uploaded, content_source[key] = push; a second push of another change → no verification (only the hidden-files guard reads)', async () => {
     remote.scripts = { 'run.sh': 'v1' };
     await writeFiles('lab1/part1', { 'scripts/run.sh': 'v2' });
     const config = makeConfig(['scripts'], history({ [key('scripts')]: remoteHash('scripts') }));
@@ -259,7 +262,9 @@ describe('push execution: verified, refused and trusted directories', () => {
     await writeFiles('lab1/part1', { 'scripts/run.sh': 'v3' });
     m.downloadContent.mockClear();
     const second = await push(next(config, first));
-    expect(m.downloadContent).not.toHaveBeenCalled();
+    // One read: the hidden-files guard's (spec U1), not a verification.
+    expect(verifications(second.events)).toEqual([]);
+    expect(m.downloadContent).toHaveBeenCalledTimes(1);
     expect(uploadedDirs()).toEqual(['scripts', 'scripts']);
     expect(second.history?.content_source).toEqual({ [key('scripts')]: 'push' });
     expect(second.history?.content_state?.[key('scripts')]).toBe(await localHash('scripts'));
@@ -334,7 +339,9 @@ describe('push execution: verified, refused and trusted directories', () => {
     uploadThrows.clear();
     m.downloadContent.mockClear();
     const second = await push(next(config, first));
-    expect(m.downloadContent).not.toHaveBeenCalled();
+    // One read: the hidden-files guard's (spec U1), not a verification.
+    expect(verifications(second.events)).toEqual([]);
+    expect(m.downloadContent).toHaveBeenCalledTimes(1);
     expect(uploadedDirs()).toEqual(['scripts', 'scripts']);
     expect(second.history?.content_state?.[key('scripts')]).toBe(await localHash('scripts'));
     expect(second.history?.content_source).toEqual({ [key('scripts')]: 'push' });
@@ -345,23 +352,28 @@ describe('push execution: verified, refused and trusted directories', () => {
     uploadThrows.add('scripts');
     const config = makeConfig(['scripts'], history({ [key('scripts')]: OTHER_HASH }, { [key('scripts')]: 'elite' }));
     const first = await push(config);
-    expect(m.downloadContent).not.toHaveBeenCalled();
+    // One read: the hidden-files guard's (spec U1), not a verification.
+    expect(verifications(first.events)).toEqual([]);
+    expect(m.downloadContent).toHaveBeenCalledTimes(1);
     expect(first.history?.content_state?.[key('scripts')]).toBe(PUSH_INCOMPLETE_MARKER);
     expect(first.history?.content_source).toEqual({ [key('scripts')]: 'push' });
 
     uploadThrows.clear();
     const second = await push(next(config, first));
-    expect(m.downloadContent).not.toHaveBeenCalled();
+    expect(verifications(second.events)).toEqual([]);
+    expect(m.downloadContent).toHaveBeenCalledTimes(2);
     expect(uploadedDirs()).toEqual(['scripts', 'scripts']);
     expect(second.history?.content_source).toEqual({ [key('scripts')]: 'push' });
   });
 
-  it('S35: hand-set content_source push on a refused dir + local change → uploaded without download', async () => {
+  it('S35: hand-set content_source push on a refused dir + local change → uploaded without verification', async () => {
     remote.scripts = { 'grade.sh': 'remote only' };
     await writeFiles('lab1/part1', { 'scripts/run.sh': 'echo 1' });
     const config = makeConfig(['scripts'], history({ [key('scripts')]: OTHER_HASH }, { [key('scripts')]: 'push' }));
     const run = await push(config);
-    expect(m.downloadContent).not.toHaveBeenCalled();
+    // One read: the hidden-files guard's (spec U1), not a verification.
+    expect(verifications(run.events)).toEqual([]);
+    expect(m.downloadContent).toHaveBeenCalledTimes(1);
     expect(uploadedDirs()).toEqual(['scripts']);
     expect(run.history?.content_source).toEqual({ [key('scripts')]: 'push' });
   });
@@ -416,8 +428,11 @@ describe('push execution: verified, refused and trusted directories', () => {
       { [key('startercode')]: 'push' },
     ));
     const run = await push(config);
-    expect(blocked(run.events).map((e) => (e.data as { reason: string }).reason)).toEqual(['container-asnlib']);
-    expect(uploadedDirs()).toEqual(['startercode']);
+    // The root listing failed, so the layout is unproven: the hidden-files
+    // guard cannot read startercode and refuses it too (spec U4).
+    expect(blocked(run.events).map((e) => (e.data as { reason: string }).reason))
+      .toEqual(['container-asnlib', 'hidden-check-incomplete']);
+    expect(uploadedDirs()).toEqual([]);
     expect(run.history?.content_state?.[key('asnlib')]).toBe(OTHER_HASH);
     expect(run.history?.content_source ?? {}).not.toHaveProperty(key('asnlib'));
   });

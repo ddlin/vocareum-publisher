@@ -54,12 +54,14 @@ export function findHiddenViolations(
  * @param args.remote - The proven remote read, or `'unproven'` when the course layout is unknown
  * @param args.dirAbs - Absolute local directory
  * @param args.pushExcludePatterns - Patterns push excludes
+ * @param args.upload - The upload map when the caller already computed it (read once, not twice)
  * @returns ok, the violating dot paths, or that the check could not be made
  */
 export async function checkHiddenFiles(args: {
   remote: RemoteRead | 'unproven';
   dirAbs: string;
   pushExcludePatterns: string[];
+  upload?: ReadonlySet<string>;
 }): Promise<HiddenGuardOutcome> {
   const { remote } = args;
   if (remote === 'unproven') {
@@ -72,7 +74,7 @@ export async function checkHiddenFiles(args: {
   if (!remote.ok) {
     return { ok: false, reason: 'hidden-check-incomplete', detail: remote.reason };
   }
-  const upload = await uploadMapPaths(args.dirAbs, args.pushExcludePatterns);
+  const upload = args.upload ?? await uploadMapPaths(args.dirAbs, args.pushExcludePatterns);
   const violations = findHiddenViolations(Object.keys(remote.files), upload);
   if (violations.length === 0) { return { ok: true }; }
   return {

@@ -42,6 +42,7 @@ const m = vi.hoisted(() => ({
   updateRubrics: vi.fn(),
   syncDirectory: vi.fn(),
   readDirectory: vi.fn(),
+  downloadContent: vi.fn(),
 }));
 
 vi.mock('../../src/api/courses', () => ({ getCourse: m.getCourse, updateCourse: m.updateCourse }));
@@ -56,6 +57,13 @@ vi.mock('../../src/api/rubrics', () => ({
   listRubrics: m.listRubrics, createRubrics: m.createRubrics, updateRubrics: m.updateRubrics,
 }));
 vi.mock('../../src/core/uploader', () => ({ syncDirectory: m.syncDirectory, readDirectory: m.readDirectory }));
+// The hidden-files guard reads each planned directory before its upload (spec
+// U1). These tests are about the asnlib guard, so Vocareum's copy reads as
+// empty: no dot paths to protect. Listings (root, sync-deletes) stay real.
+vi.mock('../../src/api/content', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/api/content')>()),
+  downloadContent: m.downloadContent,
+}));
 vi.mock('../../src/utils/git', () => ({
   commitChanges: vi.fn(),
   getCommitSha: vi.fn().mockResolvedValue('abc123'),
@@ -148,6 +156,7 @@ beforeEach(async () => {
   uploads = [];
   syncCalls = [];
   rootBody = pagesOf(CONTAINER);
+  m.downloadContent.mockResolvedValue({});
   m.getCourse.mockResolvedValue({ id: COURSE, name: 'Course' });
   m.getAssignment.mockImplementation(async (_c: unknown, _course: string, id: string) => ({ id, name: id, courseid: COURSE }));
   m.getPart.mockImplementation(async (_c: unknown, _course: string, aid: string, pid: string) => (
