@@ -172,6 +172,28 @@ describe('resolvesToHiddenTarget', () => {
     expect(await resolvesToHiddenTarget(path.join(workspaceRoot, '.course/a1'), 'startercode/a.txt')).toBe(false);
   });
 
+  it('FW6: a dangling link into a dot directory (alias -> .private/not-yet) is hidden, not fail-open', async () => {
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/.private'), { recursive: true });
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/startercode'), { recursive: true });
+    await fs.symlink('../.private/not-yet', path.join(workspaceRoot, 'asn1/startercode/alias'));
+    const base = path.join(workspaceRoot, 'asn1');
+    expect(await resolvesToHiddenTarget(base, 'startercode/alias/key')).toBe(true);
+    expect(await resolvesToHiddenTarget(base, 'startercode/alias/deeper/key')).toBe(true);
+    // A dangling link to an ordinary missing path is not hidden.
+    await fs.symlink('../plain/not-yet', path.join(workspaceRoot, 'asn1/startercode/plain'));
+    expect(await resolvesToHiddenTarget(base, 'startercode/plain/key')).toBe(false);
+    // Chained: a dangling link whose target goes through another link into a dot path.
+    await fs.symlink('alias', path.join(workspaceRoot, 'asn1/startercode/chain'));
+    expect(await resolvesToHiddenTarget(base, 'startercode/chain/key')).toBe(true);
+  });
+
+  it('FW6: a link cycle is not followed forever', async () => {
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/startercode'), { recursive: true });
+    await fs.symlink('b', path.join(workspaceRoot, 'asn1/startercode/a'));
+    await fs.symlink('a', path.join(workspaceRoot, 'asn1/startercode/b'));
+    expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'asn1'), 'startercode/a/key')).toBe(false);
+  });
+
   it('is false when the part base does not exist', async () => {
     expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'nope'), 'startercode/a.txt')).toBe(false);
   });
@@ -393,6 +415,54 @@ describe('pull never writes or unlinks through a link into a dot path (P2)', () 
     expect(applied.result.filesNotWritten).toBe(1);
     expect(applied.entry?.status).toBe('failed');
     expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
+  });
+
+  it('FW6: alias -> .private/not-yet with .private existing → nothing created under .private; symlink_skipped hidden_target', async () => {
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/.private'), { recursive: true });
+    await put('asn1/startercode/a.txt', 'OLD');
+    await fs.symlink('../.private/not-yet', path.join(workspaceRoot, 'asn1/startercode/alias'));
+    await put('asn1/scripts/run.sh', 'old');
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.txt': Buffer.from('NEW'),
+      'startercode/alias/key': Buffer.from('REMOTE'),
+      'scripts/run.sh': Buffer.from('new'),
+    });
+
+    const config = withHistory(makeConfig(), { 'asn1/startercode': 'OLD-SC' });
+    const run = await driftCheck(config);
+    expect(run.codes).toContainEqual({
+      code: 'symlink_skipped', data: { assignment: NAME, path: 'startercode/alias/key', reason: 'hidden_target' },
+    });
+    expect(Object.keys(run.drift[0].partsDrift[0].remoteFiles)).not.toContain('startercode/alias/key');
+
+    const applied = await applyDrift(config, run);
+    expect(await fs.readdir(path.join(workspaceRoot, 'asn1/.private'))).toEqual([]);
+    expect(await read('asn1/startercode/a.txt')).toBe('NEW');
+    expect(await read('asn1/scripts/run.sh')).toBe('new');
+    expect(applied.result.filesNotWritten).toBe(1);
+    expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
+  });
+
+  it('FW6: the same link appearing between plan and apply → the write-time check skips it; nothing under .private', async () => {
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/.private'), { recursive: true });
+    await put('asn1/startercode/alias/key', 'plain-old');
+    await put('asn1/scripts/run.sh', 'old');
+    mockDownloadContent.mockResolvedValue({
+      'startercode/alias/key': Buffer.from('REMOTE'),
+      'scripts/run.sh': Buffer.from('new'),
+    });
+    const config = withHistory(makeConfig(), { 'asn1/startercode': 'OLD-SC' });
+    const run = await driftCheck(config);
+
+    await fs.rm(path.join(workspaceRoot, 'asn1/startercode/alias'), { recursive: true });
+    await fs.symlink('../.private/not-yet', path.join(workspaceRoot, 'asn1/startercode/alias'));
+
+    const applied = await applyDrift(config, run);
+    expect(await fs.readdir(path.join(workspaceRoot, 'asn1/.private'))).toEqual([]);
+    expect(await read('asn1/scripts/run.sh')).toBe('new');
+    expect(hiddenSkips(applied.events)).toContainEqual({ assignment: NAME, path: 'startercode/alias/key', reason: 'hidden_target' });
+    expect(applied.result.filesNotWritten).toBe(1);
+    expect(applied.entry?.status).toBe('failed');
   });
 
   it('H17b: import into a tree where startercode -> .private → nothing created under .private', async () => {

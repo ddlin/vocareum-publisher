@@ -56,6 +56,19 @@ export async function isPathConfinedToBase(basePath: string, targetPath: string)
   return targetReal === baseReal || targetReal.startsWith(baseReal + path.sep);
 }
 
+/** How many dangling links {@link resolvesToHiddenTarget} follows before giving up. */
+const MAX_LINK_HOPS = 40;
+
+/** The raw target of `p` when it is a symlink, else undefined. */
+async function danglingLinkTarget(p: string): Promise<string | undefined> {
+  try {
+    if (!(await fs.lstat(p)).isSymbolicLink()) { return undefined; }
+    return await fs.readlink(p);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * True when writing or unlinking `relativePath` under the part directory would
  * land in a dot path once links are followed (P2): the deepest existing
@@ -63,8 +76,10 @@ export async function isPathConfinedToBase(basePath: string, targetPath: string)
  * part directory. `startercode -> .private` and `startercode/alias ->
  * ../.private` both make `startercode/alias/key` hidden. Only the part-relative
  * portion is judged, so a part under `.course/a1` is not hidden by its own
- * location. A target resolving outside the part is left to the confinement
- * checks (`isPathConfinedToBase`); a missing base has nothing to follow.
+ * location. A dangling link on the way is followed by its link text, so a
+ * link to a dot path that does not exist yet is hidden too. A target
+ * resolving outside the part is left to the confinement checks
+ * (`isPathConfinedToBase`); a missing base has nothing to follow.
  *
  * @param partBaseAbs - Absolute part directory
  * @param relativePath - `/`-separated path relative to the part directory
@@ -81,11 +96,23 @@ export async function resolvesToHiddenTarget(partBaseAbs: string, relativePath: 
   let existing = path.dirname(path.resolve(partBaseAbs, relativePath));
   const tail: string[] = [];
   let parentReal: string;
+  // A dangling link (`alias -> ../.private/not-yet`) fails realpath like a
+  // missing component, but a write would follow it: mkdir creates its target.
+  // It is followed by hand (readlink, relative to its directory) instead of
+  // being kept as its lexical name, which would fail open (FW6).
+  let hops = 0;
   for (;;) {
     try {
       parentReal = await fs.realpath(existing);
       break;
     } catch {
+      const target = await danglingLinkTarget(existing);
+      if (target !== undefined) {
+        // ELOOP's limit, so a cycle is judged like any other unresolved path.
+        if (++hops > MAX_LINK_HOPS) { return false; }
+        existing = path.resolve(path.dirname(existing), target);
+        continue;
+      }
       const up = path.dirname(existing);
       if (up === existing) { return false; }
       tail.unshift(path.basename(existing));
