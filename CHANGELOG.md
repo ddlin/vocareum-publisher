@@ -18,22 +18,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`--replace-hidden <dirs>`** allows push to delete the remote dot paths of the
   named directories (`<assignment>/<part>/<dir>`, or a bare directory name for
   every part). Interactive runs confirm; non-interactive, `--json` and CI accept.
-  A value matching no planned directory on an existing part exits 2. It never
-  applies to `hidden-check-incomplete` or to a part created in the same run.
+  A value matching no planned directory on an existing part exits 2, as does an
+  absolute path or a value with a `..` segment. `--dry-run` accepts the flag
+  without asking. It never applies to `hidden-check-incomplete` or to a part
+  created in the same run.
 - **`symlink_skipped` reason `hidden_target`**: pull skipped a write or unlink
-  that would go through a link into a dot-named path. The directory stays
-  unsynced (import marks `incomplete-pull`; a content pull keeps the old hash),
-  the run exits 6, and `pull --json` `applied` gains `filesNotWritten`.
+  that would go through a link (dangling links included) into a dot-named path.
+  The directory stays unsynced (import marks `incomplete-pull`; a content pull
+  keeps the old hash, even when that file is the only difference), the run
+  exits 6, and `pull --json` `applied` gains `filesNotWritten`.
 - Parts created from a template in a push: vocgit lists the new part's root once
   to learn its layout, then checks each directory for template dotfiles before
   uploading. A refusal there asks you to push again.
 
 ### Changed
-- An `unproven` layout now refuses every changed directory of that part with
-  `hidden-check-incomplete`; before, directories that were already trusted
-  uploaded. A directory with nothing to upload is not checked.
-- Dot-named files are now visible to the verification read, so a dotfile kept in
-  Git no longer makes verification refuse a directory.
+- An `unproven` layout now refuses every changed directory of that part that
+  has something to upload with `hidden-check-incomplete`; before, directories
+  that were already trusted uploaded. A directory with nothing to upload is not
+  checked; one that gains files after the push is planned is refused at upload
+  (push again). An untrusted directory may be refused `layout-unverified` first.
+- Dot-named files are now visible to the verification read, so verification no
+  longer refuses a directory because of a dotfile when the local copy, the
+  stored hash and Vocareum agree.
 
 ### Fixed
 - **W1.** Verification could not see dot-named files, so a remote-only dotfile
@@ -43,7 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchecked.
 - **W3.** Pull deleted a local dotfile kept in Git (the remote read lacked it, so
   drift planned it as deleted). Pull now never writes, overwrites or deletes
-  dot-named local files.
+  dot-named local files (except creating a missing `.gitkeep` scaffold). Known
+  limit: a file hard-linked to a dotfile is not detected and can be overwritten.
 
 ### Upgrade note
 Versions up to 1.7.0 still have W1-W3. Pin every CI writer (`uses:` and any
