@@ -66,13 +66,21 @@ describe('hidden-files refusal messages (U6)', () => {
     'Download limit exceeded: lab/startercode/a.bin exceeds 52428800 bytes',
     'Download limit exceeded: lab/startercode is listed as 99999999 bytes (max 52428800)',
     'Download limit exceeded: 999999999 total bytes (max 1)',
-    'directory nesting exceeds the 10-level download limit; deeper files were not read',
+    'directory nesting exceeds the 10-level download limit; it and anything below it were NOT downloaded',
     'listed_size_over_limit',
   ])('U6: byte/depth detail "%s" gives no env-var hint and says it cannot be raised', (detail) => {
     const msg = incomplete(detail);
     expect(msg).toContain(detail);
     expect(msg).not.toContain('VOCAREUM_MAX_DOWNLOAD_FILES');
     expect(msg).toContain('cannot be raised');
+  });
+
+  it.each(['budget', 'zip_over_budget'])('U6: ambiguous zip reason "%s" names both the count and byte causes', (detail) => {
+    const msg = incomplete(detail);
+    expect(msg).toContain('too many files');
+    expect(msg).toContain('VOCAREUM_MAX_DOWNLOAD_FILES');
+    expect(msg).toContain('too large');
+    expect(msg).toContain('byte limit cannot be raised');
   });
 
   it('U6: other causes get neutral retry wording', () => {

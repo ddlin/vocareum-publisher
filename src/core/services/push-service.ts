@@ -271,6 +271,10 @@ export function blockedDirectoryMessage(
       advice = ' Raise the limit and retry.';
     } else if (/more than \d+ files|listing_over_budget/.test(detail)) {
       advice = ' Raise `VOCAREUM_MAX_DOWNLOAD_FILES` and retry.';
+    } else if (/^(budget|zip_over_budget)$/.test(detail)) {
+      // Zip budget failures cover the file count and the total bytes alike.
+      advice = ' If there are too many files, raise `VOCAREUM_MAX_DOWNLOAD_FILES`; if they are too large, ' +
+        'reduce or remove files in Vocareum (the byte limit cannot be raised). Then retry.';
     } else if (/download limit|over_limit|over_budget|budget/i.test(detail)) {
       advice = ' That limit cannot be raised: reduce or remove files in Vocareum, then retry.';
     }
