@@ -118,6 +118,17 @@ describe('runZipJob: start and poll', () => {
     }
   });
 
+  it('H15: the start carries includeHidden only when hidden is set', async () => {
+    for (const hidden of [true, false, undefined]) {
+      const { client, seen } = clientWith((config) => (isStart(config)
+        ? response(config, 200, STARTED)
+        : response(config, 200, { state: 'success', message: SIGNED })));
+      await settle(runZipJob(client, IDS, BASE, createDeadline(60_000, now), now, hidden));
+      expect(seen[0].params).toEqual(hidden === true ? { dir: BASE, includeHidden: true } : { dir: BASE });
+      expect('includeHidden' in (seen[0].params ?? {})).toBe(hidden === true);
+    }
+  });
+
   it('polls at 250 ms, then doubling to a 5 s cap', async () => {
     const sentAt: number[] = [];
     const { client } = clientWith((config) => {

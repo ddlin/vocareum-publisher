@@ -93,7 +93,7 @@ async function readBounded(
   args: ZipDirectoryArgs, apiDirPath: string, counter: { remaining: number },
 ): Promise<ReadListing | 'over_budget'> {
   const listed = await listDirectoryBounded(
-    args.client, args.courseId, args.assignmentId, args.partId, apiDirPath, counter,
+    args.client, args.courseId, args.assignmentId, args.partId, apiDirPath, counter, args.budget.hidden === true,
   );
   if (!listed.complete) { return 'over_budget'; }
   const entries: FileInfo[] = [];
@@ -253,6 +253,7 @@ async function prepareZip(
   // Steps 2–3: start, poll, check the URL.
   const job = await runZipJob(
     client, { courseId: args.courseId, assignmentId: args.assignmentId, partId }, baseApiPath, deadline, args.now,
+    budget.hidden === true,
   );
   if ('reason' in job) { return job.reason; }
 
@@ -284,7 +285,7 @@ async function prepareZip(
   if ('reason' in staging) { return staging.reason; }
 
   // Step 6: filter the way the walk sees the tree.
-  const filtered = filterStaging(staging);
+  const filtered = filterStaging(staging, budget.hidden === true);
   if (filtered.cyclePattern) { return 'cycle_pattern'; }
 
   // Step 7: re-list every kept directory and the root, one running total across all.

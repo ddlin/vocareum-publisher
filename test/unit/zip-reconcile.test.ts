@@ -27,6 +27,19 @@ function listings(entries: Record<string, string[]>): Map<string, string[]> {
 const sorted = (s: Iterable<string>): string[] => [...s].sort();
 
 describe('filterStaging', () => {
+  it('H15: filterStaging keeps dot paths only when asked, through depth cut and closure', () => {
+    const deepGit = `.git/${Array.from({ length: 11 }, (_, i) => `g${i}`).join('/')}`;
+    const s = (): StagingSet => staging(['.env', 'sub/.n', deepGit, 'a.txt']);
+    const off = filterStaging(s());
+    expect(sorted(off.files.keys())).toEqual(['a.txt']);
+    expect(off.depthCut.size).toBe(0);
+    expect(off.keptDirs.has('sub')).toBe(false);
+    const on = filterStaging(s(), true);
+    expect(sorted(on.files.keys())).toEqual(['.env', 'a.txt', 'sub/.n']);
+    expect(sorted(on.depthCut).some(d => d.startsWith('.git/'))).toBe(true);
+    expect(on.keptDirs.has('sub')).toBe(true);
+  });
+
   it('S19: drops every path with a segment starting with "."', () => {
     const out = filterStaging(staging(
       ['.env', 'a/.secret', 'a/b.txt', '.git/config', 'x/.cache/y/z'],

@@ -77,10 +77,14 @@ export async function runZipJob(
   baseApiPath: string,
   deadline: Deadline,
   now: () => number,
+  hidden = false,
 ): Promise<ZipJobSuccess | ZipJobFailure> {
   const url = `/courses/${ids.courseId}/assignments/${ids.assignmentId}/parts/${ids.partId}/files`;
 
-  // Start. No includeHidden: the zip must match the step-1/step-7 listings.
+  // Start. Without includeHidden the zip omits only the dot entries directly
+  // inside the directory and keeps nested ones, so a default read must drop
+  // dot paths (filterStaging does) to match its listings. With `hidden`, the
+  // listings and the zip both include every dot entry.
   // jobStart is read when the start is handed to axios (onSend), after the
   // token and the scheduler slot: an object written while we waited for
   // either is newer than the job's start and must fail the stale check.
@@ -89,7 +93,7 @@ export async function runZipJob(
   for (let attempt = 0; ; attempt++) {
     try {
       const body = await client.request<unknown>(
-        { method: 'GET', url, params: { dir: baseApiPath } },
+        { method: 'GET', url, params: hidden ? { dir: baseApiPath, includeHidden: true } : { dir: baseApiPath } },
         { maxRetries: 1, noAuthReplay: true, deadline, zipAuth: true, onSend: () => { jobStart = now(); } },
       );
       transactionId = transactionIdOf(body);
