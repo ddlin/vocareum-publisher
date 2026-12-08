@@ -263,10 +263,19 @@ export function blockedDirectoryMessage(
   }
   if (block.reason === 'hidden-check-incomplete') {
     const detail = block.detail ?? 'unknown';
-    const limit = /budget|limit|too many|MAX_DOWNLOAD/i.test(detail)
-      ? ' Raise `VOCAREUM_MAX_DOWNLOAD_FILES` and retry.' : ' Retry later.';
+    // Only the file-count cap is adjustable; byte and depth limits are not,
+    // so the env var is named for the count causes alone (content.ts says
+    // "more than N files"; the zip listing reports `listing_over_budget`).
+    let advice = ' Retry, or fix the cause named above.';
+    if (/VOCAREUM_MAX_DOWNLOAD_FILES/.test(detail)) {
+      advice = ' Raise the limit and retry.';
+    } else if (/more than \d+ files|listing_over_budget/.test(detail)) {
+      advice = ' Raise `VOCAREUM_MAX_DOWNLOAD_FILES` and retry.';
+    } else if (/download limit|over_limit|over_budget|budget/i.test(detail)) {
+      advice = ' That limit cannot be raised: reduce or remove files in Vocareum, then retry.';
+    }
     return `Not pushing ${dirKey}: vocgit could not finish checking Vocareum's copy for dot-named files ` +
-      `(${detail}), so it cannot tell whether uploading would delete any.${limit} ` +
+      `(${detail}), so it cannot tell whether uploading would delete any.${advice} ` +
       `Or push with \`--replace-hidden ${dirKey}\` to replace the directory regardless.`;
   }
   if (block.reason === 'layout-unverified') {

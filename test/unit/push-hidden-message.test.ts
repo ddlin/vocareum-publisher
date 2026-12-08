@@ -46,18 +46,39 @@ describe('hidden-files refusal messages (U6)', () => {
     expect(msg).toContain('and 23 more');
   });
 
-  it('U6: hidden-check-incomplete names the detail and the download limit variable on a budget reason', () => {
-    const budget = blockedDirectoryMessage(
-      assignment, partAction,
-      { dir: 'startercode', reason: 'hidden-check-incomplete', detail: 'file budget exceeded' }, [],
-    );
-    expect(budget).toContain('file budget exceeded');
-    expect(budget).toContain('VOCAREUM_MAX_DOWNLOAD_FILES');
-    const other = blockedDirectoryMessage(
-      assignment, partAction,
-      { dir: 'startercode', reason: 'hidden-check-incomplete', detail: 'listing failed: boom' }, [],
-    );
-    expect(other).toContain('listing failed: boom');
-    expect(other).not.toContain('VOCAREUM_MAX_DOWNLOAD_FILES');
+  const incomplete = (detail: string): string => blockedDirectoryMessage(
+    assignment, partAction, { dir: 'startercode', reason: 'hidden-check-incomplete', detail }, [],
+  );
+
+  it('U6: file-count detail (real content.ts text) names VOCAREUM_MAX_DOWNLOAD_FILES once', () => {
+    const detail = 'Download limit exceeded: more than 5000 files while downloading lab/startercode ' +
+      '(raise it with VOCAREUM_MAX_DOWNLOAD_FILES)';
+    const msg = incomplete(detail);
+    expect(msg).toContain(detail);
+    expect(msg).toContain('Raise the limit and retry');
+    expect(msg.split('VOCAREUM_MAX_DOWNLOAD_FILES')).toHaveLength(2);
+    expect(incomplete('Download limit exceeded: more than 5000 files while downloading x'))
+      .toContain('Raise `VOCAREUM_MAX_DOWNLOAD_FILES`');
+    expect(incomplete('listing_over_budget')).toContain('VOCAREUM_MAX_DOWNLOAD_FILES');
+  });
+
+  it.each([
+    'Download limit exceeded: lab/startercode/a.bin exceeds 52428800 bytes',
+    'Download limit exceeded: lab/startercode is listed as 99999999 bytes (max 52428800)',
+    'Download limit exceeded: 999999999 total bytes (max 1)',
+    'directory nesting exceeds the 10-level download limit; deeper files were not read',
+    'listed_size_over_limit',
+  ])('U6: byte/depth detail "%s" gives no env-var hint and says it cannot be raised', (detail) => {
+    const msg = incomplete(detail);
+    expect(msg).toContain(detail);
+    expect(msg).not.toContain('VOCAREUM_MAX_DOWNLOAD_FILES');
+    expect(msg).toContain('cannot be raised');
+  });
+
+  it('U6: other causes get neutral retry wording', () => {
+    const msg = incomplete('listing failed: boom');
+    expect(msg).toContain('listing failed: boom');
+    expect(msg).toContain('Retry, or fix the cause named above');
+    expect(msg).not.toContain('VOCAREUM_MAX_DOWNLOAD_FILES');
   });
 });
