@@ -27,7 +27,7 @@ vi.mock('../../src/api/assignments', () => ({ getAssignment: mockGetAssignment }
 vi.mock('../../src/api/parts', () => ({ listParts: mockListParts, getPart: mockGetPart }));
 
 import { detectContentDrift, applyPull } from '../../src/core/services/pull-service';
-import type { PullResolver, PullInspection } from '../../src/core/services/pull-service';
+import type { PullResolver, PullInspection, PullResult } from '../../src/core/services/pull-service';
 import type { Assignment, Config } from '../../src/types/config';
 import { CollectingEventSink } from '../../src/core/services/event-sink';
 import type { ServiceEvent } from '../../src/core/services/event-sink';
@@ -114,12 +114,41 @@ async function driftCheck(config: Config): Promise<DriftRun> {
   return { drift, codes };
 }
 
-async function applyDrift(config: Config, run: DriftRun): Promise<readonly ServiceEvent[]> {
+interface HistoryEntry {
+  status: string;
+  content_state: Record<string, string>;
+  failed?: Array<{ type: string; id: string; error: string }>;
+}
+
+interface ApplyRun {
+  events: readonly ServiceEvent[];
+  result: PullResult;
+  entry: HistoryEntry | undefined;
+}
+
+function historyEntry(applyConfigUpdate: ReturnType<typeof vi.fn>): HistoryEntry | undefined {
+  const update = applyConfigUpdate.mock.calls[0]?.[0] as { publish_history?: HistoryEntry[] } | undefined;
+  return update?.publish_history?.[0];
+}
+
+async function applyDrift(config: Config, run: DriftRun): Promise<ApplyRun> {
   const { ctx, events } = makeCtx(config);
+  const applyConfigUpdate = vi.fn().mockResolvedValue(undefined);
   const inspection: PullInspection = { orphans: [], stale: [], settingsDrift: [], contentDrift: run.drift };
-  await applyPull({ applyConfigUpdate: vi.fn().mockResolvedValue(undefined) } as LockedSession, ctx,
+  const result = await applyPull({ applyConfigUpdate } as LockedSession, ctx,
     { batch: true, verbose: false, skipContent: false }, inspection, resolver());
-  return events.drain();
+  return { events: events.drain(), result, entry: historyEntry(applyConfigUpdate) };
+}
+
+/** A history whose newest entry stored `stored` for each directory. */
+function withHistory(config: Config, stored: Record<string, string>): Config {
+  return {
+    ...config,
+    publish_history: [{
+      timestamp: '2026-12-01T00:00:00Z', commit_sha: 'x', published_by: 'push', status: 'success',
+      content_state: stored,
+    }],
+  } as unknown as Config;
 }
 
 function hiddenSkips(events: readonly ServiceEvent[]): unknown[] {
@@ -211,10 +240,16 @@ describe('pull never writes or unlinks through a link into a dot path (P2)', () 
     await fs.rm(path.join(workspaceRoot, 'asn1/startercode/alias'), { recursive: true });
     await fs.symlink('../.private', path.join(workspaceRoot, 'asn1/startercode/alias'));
 
-    const events = await applyDrift(config, run);
+    const applied = await applyDrift(withHistory(config, { 'asn1/startercode': 'OLD-SC', 'asn1/scripts': 'OLD-SCR' }), run);
     expect(await read('asn1/.private/key')).toBe('SECRET');
     expect(await read('asn1/scripts/run.sh')).toBe('new');
-    expect(hiddenSkips(events)).toContainEqual({ assignment: NAME, path: 'startercode/alias/key', reason: 'hidden_target' });
+    expect(hiddenSkips(applied.events)).toContainEqual({ assignment: NAME, path: 'startercode/alias/key', reason: 'hidden_target' });
+    // The skipped directory's hash is not advanced; the run is partial.
+    expect(applied.result.filesNotWritten).toBe(1);
+    expect(applied.entry?.status).toBe('failed');
+    expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
+    expect(applied.entry?.content_state['asn1/scripts']).not.toBe('OLD-SCR');
+    expect(applied.entry?.failed).toContainEqual(expect.objectContaining({ type: 'file', id: 'asn1/startercode' }));
   });
 
   it('H19b: a planned delete under alias swapped to a .private symlink before apply → .private file not unlinked', async () => {
@@ -230,10 +265,47 @@ describe('pull never writes or unlinks through a link into a dot path (P2)', () 
     await fs.rm(path.join(workspaceRoot, 'asn1/startercode/alias'), { recursive: true });
     await fs.symlink('../.private', path.join(workspaceRoot, 'asn1/startercode/alias'));
 
-    const events = await applyDrift(config, run);
+    const applied = await applyDrift(withHistory(config, { 'asn1/startercode': 'OLD-SC' }), run);
     expect(await read('asn1/.private/old.txt')).toBe('SECRET');
     expect(await read('asn1/scripts/run.sh')).toBe('new');
-    expect(hiddenSkips(events)).toContainEqual({ assignment: NAME, path: 'startercode/alias/old.txt', reason: 'hidden_target' });
+    expect(hiddenSkips(applied.events)).toContainEqual({ assignment: NAME, path: 'startercode/alias/old.txt', reason: 'hidden_target' });
+    expect(applied.result.filesNotWritten).toBe(1);
+    expect(applied.entry?.status).toBe('failed');
+    expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
+  });
+
+  it('H19b: a phase-3 write (blocked by a deleted path) swapped into .private before apply → not written, partial', async () => {
+    // `sub/key` is a local file the remote deleted, and the remote now has a
+    // directory of that name, so the write of `sub/key/x` waits for the
+    // unlink (phase 3). Between plan and apply, `sub` becomes a link to
+    // `.private`: both the unlink and the phase-3 write would land there.
+    await put('asn1/.private/key/x', 'SECRET');
+    await put('asn1/startercode/sub/key', 'local file, deleted on remote');
+    await put('asn1/scripts/run.sh', 'old');
+    mockDownloadContent.mockResolvedValue({
+      'startercode/sub/key/x': Buffer.from('REMOTE'),
+      'scripts/run.sh': Buffer.from('new'),
+    });
+
+    const config = makeConfig();
+    const run = await driftCheck(config);
+    const diffs = run.drift[0].partsDrift[0].fileDiffs;
+    expect(diffs).toContainEqual({ filePath: 'startercode/sub/key', status: 'deleted' });
+    expect(diffs).toContainEqual({ filePath: 'startercode/sub/key/x', status: 'added' });
+
+    await fs.rm(path.join(workspaceRoot, 'asn1/startercode/sub'), { recursive: true });
+    await fs.symlink('../.private', path.join(workspaceRoot, 'asn1/startercode/sub'));
+
+    const applied = await applyDrift(withHistory(config, { 'asn1/startercode': 'OLD-SC' }), run);
+    expect(await read('asn1/.private/key/x')).toBe('SECRET');
+    expect(await read('asn1/scripts/run.sh')).toBe('new');
+    expect(hiddenSkips(applied.events)).toEqual(expect.arrayContaining([
+      { assignment: NAME, path: 'startercode/sub/key', reason: 'hidden_target' },
+      { assignment: NAME, path: 'startercode/sub/key/x', reason: 'hidden_target' },
+    ]));
+    expect(applied.result.filesNotWritten).toBe(2);
+    expect(applied.entry?.status).toBe('failed');
+    expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
   });
 
   it('H17b: import into a tree where startercode -> .private → nothing created under .private', async () => {
@@ -249,11 +321,22 @@ describe('pull never writes or unlinks through a link into a dot path (P2)', () 
     });
     const config = makeConfig(undefined, []);
     const { ctx, events } = makeCtx(config);
+    const applyConfigUpdate = vi.fn().mockResolvedValue(undefined);
     const orphan = { type: 'assignment' as const, id: 'A9', name: 'Orphan Nine', message: '' };
     const inspection: PullInspection = { orphans: [orphan], stale: [], settingsDrift: [], contentDrift: [] };
-    await applyPull({ applyConfigUpdate: vi.fn().mockResolvedValue(undefined) } as LockedSession, ctx,
+    const result = await applyPull({ applyConfigUpdate } as LockedSession, ctx,
       { batch: false, verbose: false, skipContent: false }, inspection,
       resolver({ resolveImportPath: vi.fn().mockResolvedValue('target') }));
+
+    // startercode is recorded as incomplete-pull, not hashed as complete.
+    const entry = historyEntry(applyConfigUpdate);
+    expect(entry?.content_state['target/startercode']).toBe('incomplete-pull');
+    expect(entry?.content_state['target/scripts']).toMatch(/^[0-9a-f]{64}$/);
+    expect(entry?.status).toBe('failed');
+    expect(result.filesNotWritten).toBe(2);
+    expect(result.filesNotDownloaded).toBe(0);
+    const partLine = events.drain().find((e) => typeof e.message === 'string' && e.message.includes('Part 1/1'));
+    expect(partLine?.message).toContain('wrote 1 file, 2 NOT written');
 
     expect((await fs.readdir(path.join(workspaceRoot, 'target/.private'))).sort()).toEqual(['key']);
     expect(await read('target/.private/key')).toBe('SECRET');
