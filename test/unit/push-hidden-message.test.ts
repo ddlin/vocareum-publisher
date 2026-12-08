@@ -11,8 +11,7 @@ describe('hidden-files refusal messages (U6)', () => {
   it('H13b: remote .gitkeep refusal message does not offer copying', () => {
     const msg = blockedDirectoryMessage(
       assignment, partAction,
-      { dir: 'startercode', reason: 'hidden-files', paths: ['.gitkeep'], count: 1 },
-      ['.gitkeep'],
+      { dir: 'startercode', reason: 'hidden-files', paths: ['.gitkeep'], count: 1, copyable: false },
     );
     expect(msg).toContain('.gitkeep');
     expect(msg).not.toMatch(/copy/i);
@@ -22,7 +21,7 @@ describe('hidden-files refusal messages (U6)', () => {
   it('H13b: a .git/ path never offers copying', () => {
     const msg = blockedDirectoryMessage(
       assignment, partAction,
-      { dir: 'startercode', reason: 'hidden-files', paths: ['.git/'], count: 1 }, [],
+      { dir: 'startercode', reason: 'hidden-files', paths: ['.git/'], count: 1, copyable: false },
     );
     expect(msg).not.toMatch(/copy/i);
   });
@@ -30,7 +29,7 @@ describe('hidden-files refusal messages (U6)', () => {
   it('message for .env offers copy, web removal and --replace-hidden <key>', () => {
     const msg = blockedDirectoryMessage(
       assignment, partAction,
-      { dir: 'startercode', reason: 'hidden-files', paths: ['.env'], count: 1 }, ['.gitkeep'],
+      { dir: 'startercode', reason: 'hidden-files', paths: ['.env'], count: 1, copyable: true },
     );
     expect(msg).toContain('.env');
     expect(msg).toMatch(/copy/i);
@@ -38,16 +37,24 @@ describe('hidden-files refusal messages (U6)', () => {
     expect(msg).toContain(`--replace-hidden ${key}`);
   });
 
+  it('FW4: the advice follows the guard\'s copyable decision, not the collapsed names', () => {
+    const block = { dir: 'startercode' as const, reason: 'hidden-files' as const, paths: ['.jupyter/'], count: 1 };
+    expect(blockedDirectoryMessage(assignment, partAction, { ...block, copyable: false })).not.toMatch(/copy/i);
+    expect(blockedDirectoryMessage(assignment, partAction, { ...block, copyable: true })).toMatch(/copy them into/);
+    // No decision recorded: never offer a copy that might not help.
+    expect(blockedDirectoryMessage(assignment, partAction, block)).not.toMatch(/copy/i);
+  });
+
   it('U6: says "and N more" when count exceeds the listed paths', () => {
     const msg = blockedDirectoryMessage(
       assignment, partAction,
-      { dir: 'startercode', reason: 'hidden-files', paths: ['.a', '.b'], count: 25 }, [],
+      { dir: 'startercode', reason: 'hidden-files', paths: ['.a', '.b'], count: 25 },
     );
     expect(msg).toContain('and 23 more');
   });
 
   const incomplete = (detail: string): string => blockedDirectoryMessage(
-    assignment, partAction, { dir: 'startercode', reason: 'hidden-check-incomplete', detail }, [],
+    assignment, partAction, { dir: 'startercode', reason: 'hidden-check-incomplete', detail },
   );
 
   it('U6: file-count detail (real content.ts text) names VOCAREUM_MAX_DOWNLOAD_FILES once', () => {
@@ -98,7 +105,7 @@ describe('hidden-files refusal messages (U6)', () => {
   it('U7: for a part created in this run, neither message offers --replace-hidden; both say to push again', () => {
     const files = blockedDirectoryMessage(
       assignment, partAction,
-      { dir: 'startercode', reason: 'hidden-files', paths: ['.jupyter/'], count: 1 }, [],
+      { dir: 'startercode', reason: 'hidden-files', paths: ['.jupyter/'], count: 1 },
       { createdThisRun: true },
     );
     expect(files).toContain('.jupyter/');
@@ -106,7 +113,7 @@ describe('hidden-files refusal messages (U6)', () => {
     expect(files).toMatch(/push again now that the part exists/);
     const inc = blockedDirectoryMessage(
       assignment, partAction,
-      { dir: 'startercode', reason: 'hidden-check-incomplete', detail: 'listing failed: boom' }, [],
+      { dir: 'startercode', reason: 'hidden-check-incomplete', detail: 'listing failed: boom' },
       { createdThisRun: true },
     );
     expect(inc).not.toContain('--replace-hidden');

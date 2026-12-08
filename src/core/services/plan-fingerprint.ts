@@ -84,7 +84,7 @@ export function semanticFingerprint(intent: PushIntent): string {
           blockedDirectories: part.blockedDirectories
             ? [...part.blockedDirectories]
               .sort((a, b) => a.dir.localeCompare(b.dir) || a.reason.localeCompare(b.reason))
-              .map((block) => ({ dir: block.dir, reason: block.reason, check: block.check, detail: block.detail, paths: block.paths, count: block.count }))
+              .map((block) => ({ dir: block.dir, reason: block.reason, check: block.check, detail: block.detail, paths: block.paths, count: block.count, copyable: block.copyable }))
             : undefined,
           // A created part's directories are guarded after the copy (U7):
           // the marker decides whether execution may refuse them.
@@ -94,7 +94,7 @@ export function semanticFingerprint(intent: PushIntent): string {
           hiddenReplaced: part.hiddenReplaced
             ? [...part.hiddenReplaced]
               .sort((a, b) => a.dir.localeCompare(b.dir))
-              .map((r) => ({ dir: r.dir, paths: [...r.paths].sort() }))
+              .map((r) => ({ dir: r.dir, paths: [...r.paths].sort(), count: r.count }))
             : undefined,
           // Every upload and listing of the part goes through these paths.
           apiArchitecture: part.apiArchitecture,

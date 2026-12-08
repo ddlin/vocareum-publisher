@@ -24,6 +24,10 @@ export interface BlockedDirectory {
   paths?: string[];
   /** `hidden-files` only: the total number of such paths (may exceed `paths.length`). */
   count?: number;
+  /** `hidden-files` only: copying the remote files into the repository could
+   *  clear the refusal (none is under `.git/` or push-excluded), decided on
+   *  the uncollapsed remote paths. Picks the message's advice. */
+  copyable?: boolean;
 }
 
 /**
@@ -117,9 +121,10 @@ export interface PartAction {
   guardAfterCreate?: DirectoryType[];
   /** Update only: directories whose `hidden-files` refusal the user allowed
    *  with `--replace-hidden` (spec C1), each with the reported dot paths the
-   *  upload will delete. They stay in `changedDirectories` with their real
-   *  hashes. Set by push planning only. */
-  hiddenReplaced?: { dir: DirectoryType; paths: string[] }[];
+   *  upload will delete (the first 20, collapsed) and `count`, the total.
+   *  They stay in `changedDirectories` with their real hashes. Set by push
+   *  planning only. */
+  hiddenReplaced?: { dir: DirectoryType; paths: string[]; count: number }[];
   /** The architecture whose paths this part's uploads use: configured, proven
    *  from the part's root, or the labtype guess. Set by push planning only. */
   apiArchitecture?: 'elite' | 'container';

@@ -296,7 +296,7 @@ describe('push planning: the hidden-files guard refuses uploads that would delet
     await fs.symlink(path.join(root, 'elsewhere', 'env.real'), path.join(root, 'lab1/part1/startercode/.env'));
     const { plan: p } = await plan(makeConfig(['startercode'], undefined));
 
-    expect(planBlocks(p)).toEqual([{ dir: 'startercode', reason: 'hidden-files', paths: ['.env'], count: 1 }]);
+    expect(planBlocks(p)).toEqual([{ dir: 'startercode', reason: 'hidden-files', paths: ['.env'], count: 1, copyable: true }]);
     expect(p.execution.reconciliation.assignments[0].parts[0].changedDirectories ?? []).not.toContain('startercode');
     expect(p.intent.assignments[0].parts[0].contentHashes ?? {}).not.toHaveProperty('startercode');
   });

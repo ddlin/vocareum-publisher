@@ -63,9 +63,9 @@ export interface PartIntent {
    *  Sorted; in the fingerprint (AGENTS.md #15): the marker, not a result. */
   guardAfterCreate?: DirectoryType[];
   /** Directories whose `hidden-files` refusal `--replace-hidden` allowed, with
-   *  the dot paths the upload deletes (spec C1). Sorted by dir; in the
-   *  fingerprint (AGENTS.md #15). */
-  hiddenReplaced?: { dir: DirectoryType; paths: string[] }[];
+   *  the dot paths the upload deletes (spec C1) and their total `count`.
+   *  Sorted by dir; in the fingerprint (AGENTS.md #15). */
+  hiddenReplaced?: { dir: DirectoryType; paths: string[]; count: number }[];
   /** The API path family every read and upload of this part uses. Execution
    *  never resolves it again (spec "Push"). */
   apiArchitecture: 'elite' | 'container';

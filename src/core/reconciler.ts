@@ -385,7 +385,7 @@ async function guardHiddenFiles(args: {
   partPath: string;
   allowHiddenReplace?: (target: HiddenReplaceTarget) => Promise<boolean>;
   /** Filled with each `hidden-files` refusal the callback allowed. */
-  replaced: { dir: DirectoryType; paths: string[] }[];
+  replaced: { dir: DirectoryType; paths: string[]; count: number }[];
 }): Promise<DirectoryType[]> {
   const kept: DirectoryType[] = [];
   for (const dir of args.changedDirs) {
@@ -429,13 +429,13 @@ async function guardHiddenFiles(args: {
       if (allowed) {
         // Its real hash stays in dirHashes: the plan reflects the upload (#15).
         kept.push(dir);
-        args.replaced.push({ dir, paths: [...outcome.paths] });
+        args.replaced.push({ dir, paths: [...outcome.paths], count: outcome.count });
         continue;
       }
     }
     delete args.dirHashes[dir];
     args.blocked.push(outcome.reason === 'hidden-files'
-      ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count }
+      ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count, copyable: outcome.copyable }
       : { dir, reason: 'hidden-check-incomplete', detail: outcome.detail });
   }
   return kept;
@@ -786,7 +786,7 @@ export async function reconcile(
             asnlibKey,
           );
           // Last, on what would really upload: a directory refused above is never read.
-          const hiddenReplaced: { dir: DirectoryType; paths: string[] }[] = [];
+          const hiddenReplaced: { dir: DirectoryType; paths: string[]; count: number }[] = [];
           const changedDirs = layoutCheck !== undefined && layout !== undefined
             ? await guardHiddenFiles({
               check: layoutCheck,

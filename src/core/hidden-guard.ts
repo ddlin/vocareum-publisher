@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { readDirectory } from '../utils/files';
+import { readDirectory, compileExcludedPathMatcher } from '../utils/files';
 import { hasDotSegment, collapseDotPath } from '../utils/dot-paths';
 import { sanitizeLogString } from '../api/client';
 import { assertConfinedToWorkspace } from './local-scan';
@@ -11,7 +11,7 @@ const MAX_REPORTED_PATHS = 20;
 /** The guard's verdict for one directory. */
 export type HiddenGuardOutcome =
   | { ok: true }
-  | { ok: false; reason: 'hidden-files'; paths: string[]; count: number }
+  | { ok: false; reason: 'hidden-files'; paths: string[]; count: number; copyable: boolean }
   | { ok: false; reason: 'hidden-check-incomplete'; detail: string };
 
 /**
@@ -52,6 +52,30 @@ export function findHiddenViolations(
 }
 
 /**
+ * Whether copying the violating remote files into the repository could ever
+ * satisfy the guard (spec U6): only if none of them is under `.git/` or
+ * matches a push exclude (`.gitkeep` included), since those are never in the
+ * upload map. Decided on the full paths: the collapsed names a refusal lists
+ * (`.jupyter/`) lose what a file pattern such as `.jupyter/*.json` matches.
+ *
+ * @param remotePaths - Remote paths relative to the directory
+ * @param upload - The upload map from {@link uploadMapPaths}
+ * @param pushExcludePatterns - Patterns push excludes
+ */
+export function copyingCouldSatisfy(
+  remotePaths: Iterable<string>,
+  upload: ReadonlySet<string>,
+  pushExcludePatterns: string[],
+): boolean {
+  const isExcluded = compileExcludedPathMatcher(pushExcludePatterns);
+  for (const p of remotePaths) {
+    if (!hasDotSegment(p) || upload.has(p)) { continue; }
+    if (p.split('/').includes('.git') || isExcluded(p)) { return false; }
+  }
+  return true;
+}
+
+/**
  * Compare the remote's dot paths with what the push would upload.
  *
  * @param args.remote - The proven remote read, or `'unproven'` when the course layout is unknown
@@ -78,13 +102,15 @@ export async function checkHiddenFiles(args: {
     return { ok: false, reason: 'hidden-check-incomplete', detail: remote.reason };
   }
   const upload = args.upload ?? await uploadMapPaths(args.dirAbs, args.pushExcludePatterns);
-  const violations = findHiddenViolations(Object.keys(remote.files), upload);
+  const remotePaths = Object.keys(remote.files);
+  const violations = findHiddenViolations(remotePaths, upload);
   if (violations.length === 0) { return { ok: true }; }
   return {
     ok: false,
     reason: 'hidden-files',
     paths: violations.slice(0, MAX_REPORTED_PATHS),
     count: violations.length,
+    copyable: copyingCouldSatisfy(remotePaths, upload, args.pushExcludePatterns),
   };
 }
 

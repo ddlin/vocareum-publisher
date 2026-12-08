@@ -613,7 +613,7 @@ describe('layout-unverified messages', () => {
   const k = path.join('lab1', 'part1', 'scripts');
 
   it('not verified (mismatch)', () => {
-    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'mismatch', detail: 'x' }, [])).toBe(
+    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'mismatch', detail: 'x' })).toBe(
       `Not pushing ${k}: Vocareum's copy does not match what vocgit last recorded for it (key \`${k}\`). ` +
       'Uploading would replace Vocareum\'s copy and delete files that are only there. ' +
       'Run `vocgit pull --content --assignment Lab One` and review the differences first.',
@@ -626,7 +626,7 @@ describe('layout-unverified messages', () => {
     'Run `vocgit pull --content --assignment Lab One` and review the differences first.';
 
   it('final review M2: mismatch, detail absent → says pull cannot record it either and what to fix', () => {
-    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'mismatch', detail: 'absent' }, [])).toBe(
+    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'mismatch', detail: 'absent' })).toBe(
       mismatchBase +
       ' Vocareum reports this directory absent for this part, so pull cannot record it either: if the part does not have it, ' +
       'remove it from this part\'s `directories` in vocareum.yaml; if it should, check `vocareum.architecture`.',
@@ -634,20 +634,20 @@ describe('layout-unverified messages', () => {
   });
 
   it('final review M2: mismatch, detail nothing to compare → says no hash was recorded by a push or a complete read', () => {
-    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'mismatch', detail: 'nothing to compare' }, [])).toBe(
+    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'mismatch', detail: 'nothing to compare' })).toBe(
       mismatchBase + ' vocgit has no hash for it that a push or a complete read recorded.',
     );
   });
 
   it('layout unknown', () => {
-    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'layout-unknown', detail: 'the course root listing failed: boom' }, [])).toBe(
+    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'layout-unknown', detail: 'the course root listing failed: boom' })).toBe(
       `Not pushing ${k}: vocgit could not list this part's workspace (the course root listing failed: boom), ` +
       'so it cannot check the directory before replacing it. Retry, or set `vocareum.architecture`.',
     );
   });
 
   it('not read from the disk (zip)', () => {
-    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'zip', detail: 'a file had to be downloaded one at a time' }, [])).toBe(
+    expect(blockedDirectoryMessage(assignment, partAction, { dir: 'scripts', reason: 'layout-unverified', check: 'zip', detail: 'a file had to be downloaded one at a time' })).toBe(
       `Not pushing ${k}: vocgit could not read Vocareum's copy of it as a zip (a file had to be downloaded one at a time), ` +
       'so it cannot check the directory before replacing it. Retry later; if it keeps failing, see ' +
       '\'Layout check after upgrading\' in the README.',

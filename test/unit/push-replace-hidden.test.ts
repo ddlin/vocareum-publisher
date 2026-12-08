@@ -255,6 +255,107 @@ describe('matchesReplaceHidden: which directory a --replace-hidden value names',
   });
 });
 
+describe('FW2: --replace-hidden values with .. segments, absolute paths or nothing are usage errors', () => {
+  async function usage(values: string[]): Promise<UsageError> {
+    remote.p1.startercode = { 'a.py': '1', '.cred': 's' };
+    await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
+    let caught: unknown;
+    try { await plan(makeConfig(['startercode'], undefined), { replaceHidden: values }); } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(UsageError);
+    return caught as UsageError;
+  }
+
+  it('FW2: lab1/../startercode is refused (exit 2), naming the value; nothing uploaded', async () => {
+    const error = await usage(['lab1/../startercode']);
+    expect(error.message).toContain('lab1/../startercode');
+    expect(exitCodeForCategory('usage')).toBe(2);
+    expect(uploads).toEqual([]);
+  });
+
+  it('FW2: a\\..\\startercode, startercode/.., an absolute path and an empty value are refused', async () => {
+    expect((await usage(['a\\..\\startercode'])).message).toContain('a\\..\\startercode');
+    expect((await usage(['startercode/..'])).message).toContain('startercode/..');
+    expect((await usage(['/lab1/part1/startercode'])).message).toContain('/lab1/part1/startercode');
+    expect((await usage(['C:\\lab1\\part1\\startercode'])).message).toContain('C:');
+    expect((await usage(['   '])).message).toMatch(/empty/);
+  });
+
+  it('FW2: a slashed value is never a bare name, even if it would normalise to one', () => {
+    expect(matchesReplaceHidden(['lab1/../startercode'], 'unrelated', 'p', 'startercode')).toBe(false);
+    expect(matchesReplaceHidden(['a\\..\\startercode'], 'unrelated', 'p', 'startercode')).toBe(false);
+    expect(matchesReplaceHidden(['startercode/.'], 'unrelated', 'p', 'startercode')).toBe(false);
+    // Still bare: a leading ./ and a trailing / are not segments.
+    expect(matchesReplaceHidden(['startercode/'], 'lab9', 'p', 'startercode')).toBe(true);
+    expect(matchesReplaceHidden(['./startercode/'], 'lab9', 'p', 'startercode')).toBe(true);
+    expect(matchesReplaceHidden(['.\\startercode\\'], 'lab9', 'p', 'startercode')).toBe(true);
+    // The full key still matches its own directory only.
+    expect(matchesReplaceHidden(['lab1/part1/startercode'], 'lab1', 'part1', 'startercode')).toBe(true);
+    expect(matchesReplaceHidden(['lab1/part1/startercode'], 'lab9', 'part1', 'startercode')).toBe(false);
+  });
+});
+
+describe('FW3: an allowed replacement carries the total count', () => {
+  it('FW3: hiddenReplaced has count; the non-interactive warning says "and N more"; the fingerprint covers count', async () => {
+    const dots: Record<string, string> = {};
+    for (let i = 0; i < 22; i++) { dots[`.f${String(i).padStart(2, '0')}`] = 'x'; }
+    remote.p1.startercode = { 'a.py': '1', ...dots };
+    await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
+    const run = await push(makeConfig(['startercode'], undefined), { replaceHidden: ['startercode'] });
+
+    const action = run.plan.execution.reconciliation.assignments[0].parts[0];
+    expect(action.hiddenReplaced?.[0].paths).toHaveLength(20);
+    expect(action.hiddenReplaced?.[0].count).toBe(22);
+    expect(run.plan.intent.assignments[0].parts[0].hiddenReplaced?.[0].count).toBe(22);
+    const shown = run.events.find((e) => typeof e.message === 'string' && e.message.startsWith('Replacing dot-named files'));
+    expect(shown?.message).toContain('and 2 more');
+
+    const intent = (count: number): PushIntent => ({
+      assignments: [{
+        path: 'lab1', name: 'Lab One', assignmentId: 'a1', action: 'update',
+        parts: [{
+          partId: 'p1', path: 'part1', contentHashes: { startercode: 'h' },
+          apiArchitecture: 'elite', layoutSource: 'part',
+          hiddenReplaced: [{ dir: 'startercode', paths: ['.a'], count }],
+        }],
+      }],
+    } as PushIntent);
+    expect(semanticFingerprint(intent(1))).not.toBe(semanticFingerprint(intent(40)));
+  });
+});
+
+describe('FW4: copy advice is decided from every violating path, before collapsing', () => {
+  it('FW4: remote .jupyter/state.json, exclude .jupyter/*.json → refused without copy advice', async () => {
+    remote.p1.startercode = { 'a.py': '1', '.jupyter/state.json': '{}' };
+    await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
+    const config = makeConfig(['startercode'], undefined);
+    config.publish_options = { ...config.publish_options, exclude_patterns: ['.jupyter/*.json'] };
+    const run = await push(config);
+
+    const block = run.plan.execution.reconciliation.assignments[0].parts[0].blockedDirectories?.[0];
+    expect(block).toMatchObject({ dir: 'startercode', reason: 'hidden-files', paths: ['.jupyter/'], copyable: false });
+    const message = run.events.find((e) => e.code === 'directory_blocked')?.message ?? '';
+    expect(message).toContain('.jupyter/');
+    expect(message).not.toMatch(/copy/i);
+    expect(message).toContain('--replace-hidden');
+  });
+
+  it('FW4: one copyable and one excluded path under the same collapsed name → no copy advice', async () => {
+    remote.p1.startercode = { 'a.py': '1', '.jupyter/state.json': '{}', '.jupyter/keep.cfg': 'k' };
+    await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
+    const config = makeConfig(['startercode'], undefined);
+    config.publish_options = { ...config.publish_options, exclude_patterns: ['.jupyter/*.json'] };
+    const run = await push(config);
+    expect(run.events.find((e) => e.code === 'directory_blocked')?.message).not.toMatch(/copy/i);
+  });
+
+  it('FW4: an ordinary remote .env still offers copying', async () => {
+    remote.p1.startercode = { 'a.py': '1', '.env': 'e' };
+    await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
+    const run = await push(makeConfig(['startercode'], undefined));
+    expect(run.events.find((e) => e.code === 'directory_blocked')?.message).toMatch(/copy them into/);
+  });
+});
+
 // ── H11 ──────────────────────────────────────────────────────────────────────
 
 describe('push: --replace-hidden lets a hidden-files refusal on an existing part proceed (C1)', () => {
@@ -269,9 +370,9 @@ describe('push: --replace-hidden lets a hidden-files refusal on an existing part
     const action = run.plan.execution.reconciliation.assignments[0].parts[0];
     expect(action.changedDirectories).toEqual(['startercode']);
     expect(action.blockedDirectories).toBeUndefined();
-    expect(action.hiddenReplaced).toEqual([{ dir: 'startercode', paths: ['.cred', '.git/'] }]);
+    expect(action.hiddenReplaced).toEqual([{ dir: 'startercode', paths: ['.cred', '.git/'], count: 2 }]);
     const part = run.plan.intent.assignments[0].parts[0];
-    expect(part.hiddenReplaced).toEqual([{ dir: 'startercode', paths: ['.cred', '.git/'] }]);
+    expect(part.hiddenReplaced).toEqual([{ dir: 'startercode', paths: ['.cred', '.git/'], count: 2 }]);
     // The real hash travels with the plan (constraint 15) and the stored value advances.
     expect(part.contentHashes.startercode).toBe(hashFileMap({ 'a.py': '2' }));
     expect(run.history?.content_state?.[key('startercode')]).toBe(hashFileMap({ 'a.py': '2' }));
@@ -456,8 +557,8 @@ describe('push: a bare directory name', () => {
     expect(uploadedDirs()).toEqual(['p1/startercode', 'p2/startercode']);
     expect(blocks(run.events)).toEqual([expect.objectContaining({ part_id: 'p1', directory: 'scripts', reason: 'hidden-files' })]);
     const parts = run.plan.intent.assignments[0].parts;
-    expect(parts.find((p) => p.path === 'part1')?.hiddenReplaced).toEqual([{ dir: 'startercode', paths: ['.x'] }]);
-    expect(parts.find((p) => p.path === 'part2')?.hiddenReplaced).toEqual([{ dir: 'startercode', paths: ['.y/'] }]);
+    expect(parts.find((p) => p.path === 'part1')?.hiddenReplaced).toEqual([{ dir: 'startercode', paths: ['.x'], count: 1 }]);
+    expect(parts.find((p) => p.path === 'part2')?.hiddenReplaced).toEqual([{ dir: 'startercode', paths: ['.y/'], count: 1 }]);
   });
 });
 
@@ -474,7 +575,7 @@ describe('push: the plan fingerprint covers --replace-hidden (constraint 15)', (
     expect(again.semanticFingerprint).toBe(allowed.semanticFingerprint);
 
     // The record alone shifts it, and its order does not.
-    const intent = (hiddenReplaced?: Array<{ dir: DirectoryType; paths: string[] }>): PushIntent => ({
+    const intent = (hiddenReplaced?: Array<{ dir: DirectoryType; paths: string[]; count: number }>): PushIntent => ({
       assignments: [{
         path: 'lab1', name: 'Lab One', assignmentId: 'a1', action: 'update',
         parts: [{
@@ -485,10 +586,10 @@ describe('push: the plan fingerprint covers --replace-hidden (constraint 15)', (
       }],
     } as PushIntent);
     const none = semanticFingerprint(intent());
-    const one = semanticFingerprint(intent([{ dir: 'startercode', paths: ['.cred'] }]));
-    const other = semanticFingerprint(intent([{ dir: 'startercode', paths: ['.env'] }]));
-    const both = semanticFingerprint(intent([{ dir: 'startercode', paths: ['.cred'] }, { dir: 'scripts', paths: ['.k'] }]));
-    const swapped = semanticFingerprint(intent([{ dir: 'scripts', paths: ['.k'] }, { dir: 'startercode', paths: ['.cred'] }]));
+    const one = semanticFingerprint(intent([{ dir: 'startercode', paths: ['.cred'], count: 1 }]));
+    const other = semanticFingerprint(intent([{ dir: 'startercode', paths: ['.env'], count: 1 }]));
+    const both = semanticFingerprint(intent([{ dir: 'startercode', paths: ['.cred'], count: 1 }, { dir: 'scripts', paths: ['.k'], count: 1 }]));
+    const swapped = semanticFingerprint(intent([{ dir: 'scripts', paths: ['.k'], count: 1 }, { dir: 'startercode', paths: ['.cred'], count: 1 }]));
     expect(new Set([none, one, other, both]).size).toBe(4);
     expect(swapped).toBe(both);
   });

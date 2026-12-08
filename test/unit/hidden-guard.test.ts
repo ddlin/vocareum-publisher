@@ -54,7 +54,7 @@ describe('hidden guard core', () => {
   it('H4: local .env is a symlink, remote .env -> hidden-files', async () => {
     const d = await mk({ 'real.txt': 'a', '.env': { link: 'real.txt' } });
     const r = await checkHiddenFiles({ remote: remote('.env'), dirAbs: d, pushExcludePatterns: [] });
-    expect(r).toEqual({ ok: false, reason: 'hidden-files', paths: ['.env'], count: 1 });
+    expect(r).toEqual({ ok: false, reason: 'hidden-files', paths: ['.env'], count: 1, copyable: true });
   });
 
   it('H5: remote sub/.n, local sub/a only', async () => {

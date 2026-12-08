@@ -44,7 +44,7 @@ import {
   PUSH_INCOMPLETE_MARKER,
   INCOMPLETE_PULL_MARKER,
 } from '../local-scan';
-import { calculateDirectoryHash, readFile as readTextFile, compileExcludedPathMatcher } from '../../utils/files';
+import { calculateDirectoryHash, readFile as readTextFile } from '../../utils/files';
 import { copyAssignment, getAssignment, updateAssignment } from '../../api/assignments';
 import { updateCourse } from '../../api/courses';
 import { getPart, updatePart } from '../../api/parts';
@@ -235,7 +235,6 @@ export function blockedDirectoryMessage(
   assignment: { path: string; name: string },
   partAction: Pick<PartAction, 'part' | 'asnlibRefusal'>,
   block: BlockedDirectory,
-  pushExcludePatterns: string[],
   options: {
     /** The part was created in this run: `--replace-hidden` never applies to it (U7). */
     createdThisRun?: boolean;
@@ -257,17 +256,13 @@ export function blockedDirectoryMessage(
     const paths = block.paths ?? [];
     const more = (block.count ?? paths.length) - paths.length;
     const list = paths.map((p) => `  ${p}`).join('\n') + (more > 0 ? `\n  and ${more} more` : '');
-    const isExcluded = compileExcludedPathMatcher(pushExcludePatterns);
     // A file under .git/ or matching a push exclude is never uploaded, so
-    // copying it into the repository would not make the refusal go away.
-    const copyable = paths.filter((p) => {
-      const rel = p.replace(/\/$/, '');
-      return !rel.split('/').includes('.git') && !isExcluded(rel);
-    });
+    // copying it into the repository would not make the refusal go away. The
+    // guard decided that on the full remote paths (FW4); the collapsed names
+    // listed here cannot. A block without the decision offers no copy.
     const ways: string[] = [];
-    if (copyable.length > 0) {
-      ways.push(`copy ${copyable.length === paths.length ? 'them' : 'the ones not under .git/ or excluded'} ` +
-        `into ${dirKey} in the repository`);
+    if (block.copyable === true) {
+      ways.push(`copy them into ${dirKey} in the repository`);
     }
     ways.push("remove them in Vocareum's web interface");
     if (options.createdThisRun !== true) {
@@ -346,11 +341,52 @@ function normaliseReplaceKey(value: string): string {
 }
 
 /**
+ * The raw shape of a `--replace-hidden` value: trimmed, backslashes as `/`,
+ * leading `./` and trailing `/` dropped, and nothing else resolved. A value
+ * is a bare directory name only if this has exactly one segment, so
+ * `lab1/../startercode` can never widen into every part's `startercode`.
+ */
+function rawReplaceSegments(value: string): string[] {
+  const raw = value.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+  return raw === '' ? [] : raw.split('/');
+}
+
+/**
+ * Rejects `--replace-hidden` values that cannot name one directory safely
+ * (FW2): empty after trimming, absolute (`/x`, `C:\x`), or with a `..`
+ * segment. `..` would normalise a scoped key into a bare name that matches
+ * every part, and in an unattended run the flag is the only consent.
+ *
+ * @param values - The flag's values, already split on commas
+ * @throws UsageError naming each rejected value
+ */
+export function validateReplaceHiddenValues(values: readonly string[]): void {
+  const bad: string[] = [];
+  for (const value of values) {
+    const slashed = value.trim().replace(/\\/g, '/');
+    if (slashed === '') {
+      bad.push(`"${value}" (empty)`);
+    } else if (slashed.startsWith('/') || /^[A-Za-z]:/.test(slashed)) {
+      bad.push(`"${value}" (absolute path)`);
+    } else if (slashed.split('/').includes('..')) {
+      bad.push(`"${value}" (contains a .. segment)`);
+    }
+  }
+  if (bad.length > 0) {
+    throw new UsageError(
+      `--replace-hidden ${bad.join(', ')} is not a directory name. Name the directory as the refusal message does ` +
+      '(<assignment>/<part>/<dir>, relative to the workspace, with no `..`) or by its bare directory name.',
+    );
+  }
+}
+
+/**
  * True when one of the `--replace-hidden` values names this directory (spec
  * C1): either the full key `<assignment>/<part>/<dir>`, compared after
- * {@link normaliseReplaceKey} on both sides, or a bare directory name (no
- * `/` once normalised), which names that directory in every part in scope. A
- * partial key such as `<part>/<dir>` names nothing.
+ * {@link normaliseReplaceKey} on both sides, or a bare directory name (one
+ * segment as typed, see {@link rawReplaceSegments}), which names that
+ * directory in every part in scope. A partial key such as `<part>/<dir>`, and
+ * any value with a `..` segment, names nothing.
  *
  * @param values - The flag's values, already split on commas
  * @param assignmentPath - The assignment's `path` in vocareum.yaml
@@ -366,9 +402,10 @@ export function matchesReplaceHidden(
 ): boolean {
   const full = normaliseReplaceKey(`${assignmentPath}/${partPath}/${dir}`);
   return values.some((value) => {
-    const v = normaliseReplaceKey(value);
-    if (v === '') { return false; }
-    return v.includes('/') ? v === full : v === dir;
+    const segments = rawReplaceSegments(value);
+    if (segments.length === 0 || segments.includes('..')) { return false; }
+    if (segments.length === 1) { return segments[0] === dir; }
+    return normaliseReplaceKey(value) === full;
   });
 }
 
@@ -512,6 +549,7 @@ export async function planPush(
   // unattended run (--non-interactive, --json, CI: req.nonInteractive) and a
   // dry run take the flag as the answer; an interactive run asks, default no.
   const replaceValues = req.replaceHidden ?? [];
+  validateReplaceHiddenValues(replaceValues);
   const allowHiddenReplace = replaceValues.length > 0
     ? async (target: HiddenReplaceTarget): Promise<boolean> => {
       if (!matchesReplaceHidden(replaceValues, target.assignmentPath, target.partPath, target.dir)) { return false; }
@@ -611,16 +649,17 @@ export async function planPush(
       for (const block of partAction.blockedDirectories ?? []) {
         events.emit({
           level: 'warn',
-          message: `Blocked (${block.reason}): ${blockedDirectoryMessage(action.assignment, partAction, block, publishExcludePatterns(workingConfig))}`,
+          message: `Blocked (${block.reason}): ${blockedDirectoryMessage(action.assignment, partAction, block)}`,
         });
       }
       // An allowed replacement is shown the same way, before "Proceed with push?".
       for (const replaced of partAction.hiddenReplaced ?? []) {
         const dirKey = path.join(action.assignment.path, partAction.part.path, replaced.dir);
+        const more = replaced.count - replaced.paths.length;
         events.emit({
           level: 'warn',
           message: `Replacing dot-named files in ${dirKey} (--replace-hidden): uploading deletes them on Vocareum:\n` +
-            replaced.paths.map((p) => `  ${p}`).join('\n'),
+            replaced.paths.map((p) => `  ${p}`).join('\n') + (more > 0 ? `\n  and ${more} more` : ''),
         });
       }
     }
@@ -855,7 +894,7 @@ export async function planPush(
           ? {
             hiddenReplaced: [...partAction.hiddenReplaced]
               .sort((a, b) => a.dir.localeCompare(b.dir))
-              .map((r) => ({ dir: r.dir, paths: [...r.paths] })),
+              .map((r) => ({ dir: r.dir, paths: [...r.paths], count: r.count })),
           }
           : {}),
         apiArchitecture: layout.apiArchitecture,
@@ -1517,7 +1556,7 @@ export async function executePush(
       const blockedDirectories = partIntent.blockedDirectories ?? [];
       for (const block of blockedDirectories) {
         const dirKey = path.join(action.assignment.path, partAction.part.path, block.dir);
-        const message = blockedDirectoryMessage(action.assignment, partAction, block, publishExcludePatterns(workingConfig));
+        const message = blockedDirectoryMessage(action.assignment, partAction, block);
         events.emit({
           level: 'error',
           code: 'directory_blocked',
@@ -1753,7 +1792,7 @@ export async function executePush(
           const markedKey = path.join(action.assignment.path, partAction.part.path, dir);
           if (lastHistory?.content_state?.[markedKey] === INCOMPLETE_PULL_MARKER) {
             const block: BlockedDirectory = { dir, reason: 'incomplete-pull' };
-            const message = blockedDirectoryMessage(action.assignment, partAction, block, publishExcludePatterns(workingConfig));
+            const message = blockedDirectoryMessage(action.assignment, partAction, block);
             events.emit({
               level: 'error',
               code: 'directory_blocked',
@@ -1800,10 +1839,10 @@ export async function executePush(
             });
             if (!outcome.ok) {
               const block: BlockedDirectory = outcome.reason === 'hidden-files'
-                ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count }
+                ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count, copyable: outcome.copyable }
                 : { dir, reason: 'hidden-check-incomplete', detail: outcome.detail };
               const message = blockedDirectoryMessage(
-                action.assignment, partAction, block, publishExcludePatterns(workingConfig), { createdThisRun: true },
+                action.assignment, partAction, block, { createdThisRun: true },
               );
               events.emit({
                 level: 'error',
