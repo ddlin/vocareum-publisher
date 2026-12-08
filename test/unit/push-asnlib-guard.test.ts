@@ -481,7 +481,9 @@ describe('S34: create path', () => {
     remoteFrom(labs);
     const history = await historyFor([labs[0]]);
     rootBody = pagesOf(CONTAINER);
-    const run = await push(makeConfig(labs, history, { template_assignment_id: 'tmpl-9' }));
+    // A configured architecture: the created part's layout is then known, so
+    // the after-creation hidden-files read (U7) runs instead of refusing.
+    const run = await push(makeConfig(labs, history, { template_assignment_id: 'tmpl-9', architecture: 'container' }));
 
     expect(rootRequests.filter((r) => r.page === 0).map((r) => r.url))
       .toEqual([`/courses/${COURSE}/assignments/a1/parts/p1/files`]);
@@ -498,7 +500,7 @@ describe('S34: create path', () => {
     const labs = await createWorld();
     remoteFrom(labs);
     rootBody = pagesOf(ELITE);
-    const run = await push(makeConfig(labs, await historyFor([labs[0]])));
+    const run = await push(makeConfig(labs, await historyFor([labs[0]]), { architecture: 'elite' }));
     expect(part(run.plan, 1).blockedDirectories).toBeUndefined();
     expect(uploads).toEqual([{ partId: 'p2', dir: 'startercode' }, { partId: 'p2', dir: 'asnlib' }]);
     expect(run.result.success).toBe(true);
@@ -537,7 +539,8 @@ describe('S34: create path', () => {
     m.copyAssignment.mockResolvedValue({ assignment_id: 'a1', parts: [{ part_id: 'p1', seqnum: '0' }] });
     const fresh: Lab[] = [{ path: 'lab1', assignmentId: null, partId: null, template: 'tmpl-9' }];
     remoteFrom(fresh);
-    const first = await push(makeConfig(fresh));
+    // Configured so the created part's after-creation read (U7) can run.
+    const first = await push(makeConfig(fresh, undefined, { architecture: 'elite' }));
     return { labs: [{ path: 'lab1', assignmentId: 'a1', partId: 'p1' }], first };
   }
 
@@ -983,7 +986,10 @@ describe('--sync-deletes with a refused asnlib (Container course)', () => {
     remoteFrom(labs);
     rootBody = pagesOf(CONTAINER);
     answerListings = true;
-    const run = await push(makeConfig(labs, await historyFor([labs[0]]), { template_assignment_id: 'tmpl-9' }), { syncDeletes: true });
+    const run = await push(
+      makeConfig(labs, await historyFor([labs[0]]), { template_assignment_id: 'tmpl-9', architecture: 'container' }),
+      { syncDeletes: true },
+    );
 
     expect(part(run.plan, 1).blockedDirectories).toEqual([{ dir: 'asnlib', reason: 'container-asnlib' }]);
     expect(part(run.plan, 1).reconcileDeleteDirectories).toEqual(['startercode']);

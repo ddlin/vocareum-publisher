@@ -26,7 +26,7 @@ import { ROOT_LISTING_FAILED } from './course-architecture';
 import { createPartLayoutResolver, type PartLayout, type PartLayoutResolver } from './part-layout';
 import { isContentHash, isTrusted, sourceOf } from './provenance';
 import type { RemoteRead, RemoteReadArgs, VerifyDirectoryArgs, VerifyOutcome } from './layout-verification';
-import { checkHiddenFiles, uploadMapPaths, type HiddenGuardOutcome } from './hidden-guard';
+import { guardDirectoryForHidden } from './hidden-guard';
 import { newZipPartState, type ZipPartState } from '../api/zip-directory';
 import { calculateDirectoryHash } from '../utils/files';
 import { getCourse } from '../api/courses';
@@ -373,39 +373,22 @@ async function guardHiddenFiles(args: {
 }): Promise<DirectoryType[]> {
   const kept: DirectoryType[] = [];
   for (const dir of args.changedDirs) {
-    let outcome: HiddenGuardOutcome;
-    try {
-      const key = path.join(args.assignmentPath, args.partPath, dir);
-      await assertConfinedToWorkspace(args.baseDir, key);
-      const dirAbs = path.resolve(args.baseDir, key);
-      const upload = await uploadMapPaths(dirAbs, args.check.pushExcludePatterns);
-      if (upload.size === 0) {
-        // The uploader sends nothing for an empty map (no `reset: 1`), so
-        // nothing on Vocareum can be deleted: no read, no refusal.
-        kept.push(dir);
-        continue;
-      }
-      let remote: RemoteRead | 'unproven';
-      const reused = args.remoteReads.get(dir);
-      if (args.layout.source === 'unproven') {
-        remote = 'unproven';
-      } else if (reused !== undefined) {
-        // The guard reads only the keys; the bytes were already checked.
-        remote = { ok: true, files: Object.fromEntries(reused.map((p) => [p, Buffer.alloc(0)])) };
-      } else {
-        remote = await args.check.readRemote({
+    const reused = args.remoteReads.get(dir);
+    const outcome = await guardDirectoryForHidden({
+      baseDir: args.baseDir,
+      key: path.join(args.assignmentPath, args.partPath, dir),
+      pushExcludePatterns: args.check.pushExcludePatterns,
+      read: async (): Promise<RemoteRead | 'unproven'> => {
+        if (args.layout.source === 'unproven') { return 'unproven'; }
+        if (reused !== undefined) {
+          // The guard reads only the keys; the bytes were already checked.
+          return { ok: true, files: Object.fromEntries(reused.map((p) => [p, Buffer.alloc(0)])) };
+        }
+        return args.check.readRemote({
           assignmentId: args.assignmentId, partId: args.partId, dir, layout: args.layout, zipState: args.zipState,
         });
-      }
-      outcome = await checkHiddenFiles({ remote, dirAbs, pushExcludePatterns: args.check.pushExcludePatterns, upload });
-    } catch (error) {
-      // A missing or unreadable local tree, or a throw out of an injected
-      // read: this directory cannot be proven safe, the rest plan on.
-      outcome = {
-        ok: false, reason: 'hidden-check-incomplete',
-        detail: sanitizeLogString(error instanceof Error ? error.message : String(error)),
-      };
-    }
+      },
+    });
     if (outcome.ok) {
       kept.push(dir);
       continue;
@@ -896,6 +879,11 @@ export async function reconcile(
           ...(createLayout !== undefined
             ? { apiArchitecture: createLayout.architecture, layoutSource: createLayout.source }
             : {}),
+          // The part does not exist yet, so the hidden-files guard cannot read
+          // it now: execution runs it after the copy, before each upload (U7).
+          ...(layoutCheck !== undefined && createDirs.length > 0
+            ? { guardAfterCreate: [...createDirs].sort() }
+            : {}),
         });
       }
     }
@@ -1189,6 +1177,14 @@ export function displayPlan(plan: ReconciliationPlan, events: EventSink = new Lo
     events.emit({ level: 'info', message: 'Assignments to Create:' });
     plan.assignments.filter(a => a.type === 'create').forEach(a => {
       events.emit({ level: 'plain', message: `  + ${a.assignment.name} (from template)` });
+      a.parts.forEach(p => {
+        if ((p.guardAfterCreate?.length ?? 0) > 0) {
+          events.emit({
+            level: 'plain',
+            message: `    - Part ${p.part.name ?? p.part.path}: guard after creation: ${(p.guardAfterCreate ?? []).join(', ')}`,
+          });
+        }
+      });
     });
   }
 

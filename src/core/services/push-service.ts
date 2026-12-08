@@ -25,7 +25,9 @@ import type { HistorySettingChange, HistoryFileChange, HistoryRubricChange, Assi
 import type { PublishResult, ReconciliationPlan, PartAction, BlockedDirectory } from '../../types/state';
 import { screenExcludedDeletes } from '../excluded-deletes';
 import { reconcile, displayPlan, type LayoutReadArgs, type LayoutVerifyArgs } from '../reconciler';
-import { createPartLayoutResolver, emitLayoutUnproven } from '../part-layout';
+import { createPartLayoutResolver, emitLayoutUnproven, layoutDirectories } from '../part-layout';
+import { guardDirectoryForHidden } from '../hidden-guard';
+import { newZipPartState, type ZipPartState } from '../../api/zip-directory';
 import { readRemoteDirectory, verifyDirectory, type RemoteRead, type VerifyOutcome } from '../layout-verification';
 import { resolveZipTimeoutMs } from '../../utils/zip-switches';
 import { warnEvent } from '../diagnostics';
@@ -314,6 +316,17 @@ export function blockedDirectoryMessage(
   return `Not pushing ${dirKey}: the last pull could not download every file in it, ` +
     `so uploading it would DELETE those files on Vocareum. Complete it first with ` +
     `\`vocgit pull --batch --content --assignment ${assignment.name}\`.`;
+}
+
+/**
+ * The `directory_blocked` data for one refused directory: the same shape from
+ * the plan's block pass and from the after-creation guard (spec U6, U7).
+ */
+function directoryBlockedData(partId: string, block: BlockedDirectory): Record<string, unknown> {
+  return {
+    part_id: partId, directory: block.dir, reason: block.reason,
+    ...(block.reason === 'hidden-files' ? { paths: block.paths ?? [], count: block.count ?? 0 } : {}),
+  };
 }
 
 /**
@@ -717,6 +730,9 @@ export async function planPush(
         rubricReadFailed: partAction.rubricReadFailed,
         ...(partAction.blockedDirectories !== undefined
           ? { blockedDirectories: partAction.blockedDirectories.map((block) => ({ ...block })) }
+          : {}),
+        ...(partAction.guardAfterCreate !== undefined
+          ? { guardAfterCreate: [...partAction.guardAfterCreate].sort() }
           : {}),
         apiArchitecture: layout.apiArchitecture,
         layoutSource: layout.layoutSource,
@@ -1373,10 +1389,7 @@ export async function executePush(
           level: 'error',
           code: 'directory_blocked',
           message,
-          data: {
-            part_id: partId, directory: block.dir, reason: block.reason,
-            ...(block.reason === 'hidden-files' ? { paths: block.paths ?? [], count: block.count ?? 0 } : {}),
-          },
+          data: directoryBlockedData(partId, block),
         });
         result.failed.push({ type: 'file', id: dirKey, error: message });
         result.success = false;
@@ -1584,6 +1597,9 @@ export async function executePush(
           if (abortOnError) { shouldAbort = true; break assignmentLoop; }
           continue;
         }
+        // One zip state per part for the after-creation guard's reads, which
+        // run one at a time (as planning shares one per existing part).
+        let createdZipState: ZipPartState | undefined;
         for (const dir of contentDirectories) {
           // Defence in depth: the planner never plans a directory it blocked,
           // whatever the reason. The block pass above already reported it with
@@ -1610,6 +1626,58 @@ export async function executePush(
             result.success = false;
             if (abortOnError) { shouldAbort = true; break assignmentLoop; }
             continue;
+          }
+          if (partIntent.guardAfterCreate?.includes(dir) === true) {
+            // A part created in this run: the template copy may have brought
+            // dot paths (`.jupyter/`) that this upload's reset:1 would delete.
+            // Checked now, after the copy, exactly as planning checks an
+            // existing part (spec U7), with the intent's layout.
+            const outcome = await guardDirectoryForHidden({
+              baseDir: workspaceRoot,
+              key: markedKey,
+              pushExcludePatterns: publishExcludePatterns(workingConfig),
+              read: async (): Promise<RemoteRead | 'unproven'> => {
+                if (partIntent.layoutSource === 'unproven') { return 'unproven'; }
+                createdZipState ??= newZipPartState();
+                return readRemoteDirectory({
+                  client: ctx.client,
+                  courseId: workingConfig.vocareum.course_id,
+                  assignmentId: uploadAssignmentId,
+                  partId,
+                  dir,
+                  layout: {
+                    source: partIntent.layoutSource,
+                    architecture: partIntent.apiArchitecture,
+                    defaultDirectories: layoutDirectories(partIntent.apiArchitecture),
+                  },
+                  zipState: createdZipState,
+                  timeoutMs: resolveZipTimeoutMs(),
+                  events,
+                });
+              },
+            });
+            if (!outcome.ok) {
+              const block: BlockedDirectory = outcome.reason === 'hidden-files'
+                ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count }
+                : { dir, reason: 'hidden-check-incomplete', detail: outcome.detail };
+              const message = blockedDirectoryMessage(action.assignment, partAction, block, publishExcludePatterns(workingConfig));
+              events.emit({
+                level: 'error',
+                code: 'directory_blocked',
+                message,
+                data: directoryBlockedData(partId, block),
+              });
+              result.failed.push({ type: 'file', id: markedKey, error: message });
+              result.success = false;
+              // Nothing was uploaded: no value describes Vocareum's copy of
+              // this new part, so none is kept. A value retained from an
+              // older history must not stop the next push from planning
+              // (and guarding) it again.
+              delete result.contentState[markedKey];
+              delete result.contentSource[markedKey];
+              if (abortOnError) { shouldAbort = true; break assignmentLoop; }
+              continue;
+            }
           }
           try {
             const dirKey = path.join(action.assignment.path, partAction.part.path, dir);

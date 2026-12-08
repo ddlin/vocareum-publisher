@@ -110,6 +110,11 @@ export interface PartAction {
    *    verified against Vocareum's copy (`check` says why).
    *  Never in `changedDirectories`. */
   blockedDirectories?: BlockedDirectory[];
+  /** Create only: the planned directories of a part this push creates, sorted.
+   *  The part has nothing to list at planning, so executePush runs the
+   *  hidden-files guard on each after the template copy and before its
+   *  upload (spec U7). Set by push planning only. */
+  guardAfterCreate?: DirectoryType[];
   /** The architecture whose paths this part's uploads use: configured, proven
    *  from the part's root, or the labtype guess. Set by push planning only. */
   apiArchitecture?: 'elite' | 'container';

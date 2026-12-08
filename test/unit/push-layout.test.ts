@@ -564,7 +564,33 @@ describe('push execution: create', () => {
     roots = {};
   });
 
-  it('S23: create with retained history (container / push / none) → every dir uploaded, source push; layoutSource unproven; no root listing for the new part', async () => {
+  it('S23: create with retained history (container / push / none), configured architecture → every dir guarded after the copy and uploaded, source push; no root listing for the new part', async () => {
+    await writeFiles('lab1/part1', { 'scripts/run.sh': '1', 'startercode/a.py': '1', 'lib/l.py': '1' });
+    const config = makeConfig(['scripts', 'startercode', 'lib'], history(
+      {
+        [key('scripts')]: OTHER_HASH,
+        [key('startercode')]: await localHash('startercode'),
+        [key('lib')]: 'b'.repeat(64),
+      },
+      { [key('scripts')]: 'container', [key('startercode')]: 'push' },
+    ), { create: true, architecture: 'container' });
+    const run = await push(config);
+
+    expect(intentPart(run.plan)).toMatchObject({ partId: null, layoutSource: 'config', apiArchitecture: 'container' });
+    expect(intentPart(run.plan).guardAfterCreate).toEqual(['lib', 'scripts', 'startercode']);
+    expect(uploadedDirs().sort()).toEqual(['lib', 'scripts', 'startercode']);
+    expect(uploads.every((u) => u.partId === 'p9')).toBe(true);
+    expect(lister).not.toHaveBeenCalled();
+    // One hidden-files read per directory of the new part, after the copy (U7).
+    expect(m.downloadContent).toHaveBeenCalledTimes(3);
+    expect(m.downloadContent.mock.calls.every((c) => c[3] === 'p9')).toBe(true);
+    expect(m.syncDirectory.mock.calls[0][6]).toMatchObject({ architecture: 'container', layoutSource: 'config' });
+    expect(run.history?.content_source).toEqual({
+      [key('scripts')]: 'push', [key('startercode')]: 'push', [key('lib')]: 'push',
+    });
+  });
+
+  it('S23 + U7: create with retained history and an unproven layout → every dir refused hidden-check-incomplete after the copy; retained values dropped; no root listing', async () => {
     await writeFiles('lab1/part1', { 'scripts/run.sh': '1', 'startercode/a.py': '1', 'lib/l.py': '1' });
     const config = makeConfig(['scripts', 'startercode', 'lib'], history(
       {
@@ -577,19 +603,20 @@ describe('push execution: create', () => {
     const run = await push(config);
 
     expect(intentPart(run.plan)).toMatchObject({ partId: null, layoutSource: 'unproven', apiArchitecture: 'container' });
-    expect(uploadedDirs().sort()).toEqual(['lib', 'scripts', 'startercode']);
-    expect(uploads.every((u) => u.partId === 'p9')).toBe(true);
+    expect(m.copyAssignment).toHaveBeenCalledTimes(1);
+    expect(uploads).toEqual([]);
     expect(lister).not.toHaveBeenCalled();
     expect(m.downloadContent).not.toHaveBeenCalled();
-    expect(m.syncDirectory.mock.calls[0][6]).toMatchObject({ architecture: 'container', layoutSource: 'unproven' });
-    expect(run.history?.content_source).toEqual({
-      [key('scripts')]: 'push', [key('startercode')]: 'push', [key('lib')]: 'push',
-    });
+    expect(run.result.success).toBe(false);
+    expect(run.result.created).toEqual([{ type: 'assignment', id: 'a9', parts: ['p9'] }]);
+    // Nothing describes the new part's copy: the next push plans every dir again.
+    expect(run.history?.content_state ?? {}).toEqual({});
+    expect(run.history?.content_source ?? {}).toEqual({});
   });
 
   it('S23: create with a retained incomplete-pull → that dir not uploaded', async () => {
     await writeFiles('lab1/part1', { 'scripts/run.sh': '1', 'startercode/a.py': '1' });
-    const config = makeConfig(['scripts', 'startercode'], history({ [key('scripts')]: INCOMPLETE_PULL_MARKER }), { create: true });
+    const config = makeConfig(['scripts', 'startercode'], history({ [key('scripts')]: INCOMPLETE_PULL_MARKER }), { create: true, architecture: 'container' });
     const run = await push(config);
     expect(uploadedDirs()).toEqual(['startercode']);
     expect(run.history?.content_state?.[key('scripts')]).toBe(INCOMPLETE_PULL_MARKER);

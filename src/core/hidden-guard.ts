@@ -1,5 +1,8 @@
+import * as path from 'path';
 import { readDirectory } from '../utils/files';
 import { hasDotSegment, collapseDotPath } from '../utils/dot-paths';
+import { sanitizeLogString } from '../api/client';
+import { assertConfinedToWorkspace } from './local-scan';
 import type { RemoteRead } from './layout-verification';
 
 /** How many collapsed paths a refusal lists; `count` carries the full total. */
@@ -83,4 +86,39 @@ export async function checkHiddenFiles(args: {
     paths: violations.slice(0, MAX_REPORTED_PATHS),
     count: violations.length,
   };
+}
+
+/**
+ * The guard for one directory a push is about to upload (spec U2–U5), shared
+ * by planning (existing parts) and execution (parts created in this run, U7),
+ * so both decide alike. An empty upload map is not read: the uploader sends
+ * nothing for it, so no `reset: 1` can delete anything. Never throws: a
+ * missing or unreadable local tree, a workspace escape or a throw out of
+ * `read` is `hidden-check-incomplete` with a sanitized detail.
+ *
+ * @param args.baseDir - Workspace root
+ * @param args.key - Directory key relative to the workspace (assignment/part/dir)
+ * @param args.pushExcludePatterns - `publishExcludePatterns(config)`
+ * @param args.read - Vocareum's copy, or `'unproven'`; called only for a non-empty upload map
+ * @returns the verdict for this directory
+ */
+export async function guardDirectoryForHidden(args: {
+  baseDir: string;
+  key: string;
+  pushExcludePatterns: string[];
+  read: () => Promise<RemoteRead | 'unproven'>;
+}): Promise<HiddenGuardOutcome> {
+  try {
+    await assertConfinedToWorkspace(args.baseDir, args.key);
+    const dirAbs = path.resolve(args.baseDir, args.key);
+    const upload = await uploadMapPaths(dirAbs, args.pushExcludePatterns);
+    if (upload.size === 0) { return { ok: true }; }
+    const remote = await args.read();
+    return await checkHiddenFiles({ remote, dirAbs, pushExcludePatterns: args.pushExcludePatterns, upload });
+  } catch (error) {
+    return {
+      ok: false, reason: 'hidden-check-incomplete',
+      detail: sanitizeLogString(error instanceof Error ? error.message : String(error)),
+    };
+  }
 }

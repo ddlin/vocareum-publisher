@@ -1,4 +1,4 @@
-import type { Config, PublishHistory } from '../../types/config';
+import type { Config, DirectoryType, PublishHistory } from '../../types/config';
 import type { ReconciliationPlan, BlockedDirectory } from '../../types/state';
 import type { RubricSyncPlan } from '../../types/api';
 import type { PullZipSettings } from '../../utils/zip-switches';
@@ -51,6 +51,10 @@ export interface PartIntent {
    *  executePush reports and refuses each; included in the fingerprint
    *  (AGENTS.md #15), reason and all. */
   blockedDirectories?: BlockedDirectory[];
+  /** Directories of a part created in this push that executePush checks for
+   *  remote dot paths after the template copy, before uploading (spec U7).
+   *  Sorted; in the fingerprint (AGENTS.md #15): the marker, not a result. */
+  guardAfterCreate?: DirectoryType[];
   /** The API path family every read and upload of this part uses. Execution
    *  never resolves it again (spec "Push"). */
   apiArchitecture: 'elite' | 'container';
