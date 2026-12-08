@@ -32,6 +32,7 @@ import {
   readDirectory,
   compileExcludedPathMatcher,
 } from '../../utils/files';
+import { hasDotSegment } from '../../utils/dot-paths';
 import { isPathConfinedToBase } from '../../utils/path-security';
 import { getCommitSha, getGitUserName } from '../../utils/git';
 import type { PublishHistory, HistoryFailedEntity } from '../../types/config';
@@ -736,7 +737,17 @@ async function ensurePartDirectories(
       isEmpty = true;
     }
 
-    if (isEmpty) {
+    // Create .gitkeep only when no entry of that name exists. lstat counts a
+    // symlink as existing, so an existing file is never truncated and a link is
+    // never written through (P3).
+    let gitkeepExists = true;
+    try {
+      await fs.lstat(path.join(dirPath, '.gitkeep'));
+    } catch (error) {
+      gitkeepExists = (error as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+
+    if (isEmpty && !gitkeepExists) {
       await writeFile(path.join(dirPath, '.gitkeep'), '');
       if (verbose) {
         events.emit({ level: 'debug', message: `Created ${dirPath}/.gitkeep` });
@@ -813,6 +824,8 @@ async function writeFilesToDirectory(
   const basePath = partPath === '.' ? assignmentPath : path.join(assignmentPath, partPath);
 
   for (const [relativePath, content] of Object.entries(files)) {
+    // Pull never writes a dot path (P1), whatever the map holds.
+    if (hasDotSegment(relativePath)) { continue; }
     validatePath(basePath, relativePath);
     await writeFileUnderBase(basePath, relativePath, content);
 
@@ -1463,6 +1476,9 @@ export async function detectContentDrift(
         }
         const remoteFiles: FileMap = {};
         for (const [key, bytes] of Object.entries(fetchedFiles)) {
+          // Dot paths are never compared or written by pull (P1): `key` is relative
+          // to the part directory, so a part under `.course/` is unaffected.
+          if (hasDotSegment(key)) { continue; }
           if (!unread.has(key.split('/')[0] as DirectoryType)) { remoteFiles[key] = bytes; }
         }
         const directories = downloadPlan.directories.filter((dir) => !unread.has(dir));
@@ -1589,6 +1605,8 @@ export async function detectContentDrift(
             skipped?.push({ assignmentName: assignment.name, reason: `could not read local ${unreadable}; it was not compared` });
           }
           for (const relativePath of walked.files) {
+            // A local dot path is never planned for deletion (P1).
+            if (hasDotSegment(relativePath)) { continue; }
             if (remoteFiles[relativePath] !== undefined) { continue; }
             // Under a Vocareum-managed link the remote content is unreadable,
             // not deleted: never plan an unlink there. Report the check as
