@@ -34,7 +34,7 @@ function canonicalizeValue(value: unknown): unknown {
  * - assignment paths, assignmentIds, templateAssignmentIds, actions, settingsPayloads
  * - part paths, partIds, contentHashes, settingsPayloads, deletePaths,
  *   reconcileDeleteDirectories, rubricPlan, rubricReadFailed, blockedDirectories
- *   (reason, check and detail), guardAfterCreate, hiddenReplaced, apiArchitecture, layoutSource
+ *   (reason, check and detail), guardAfterCreate, hiddenReplaced, emptyAtPlan, apiArchitecture, layoutSource
  *
  * Canonicalization:
  * 1. Sort assignments by path
@@ -96,6 +96,8 @@ export function semanticFingerprint(intent: PushIntent): string {
               .sort((a, b) => a.dir.localeCompare(b.dir))
               .map((r) => ({ dir: r.dir, paths: [...r.paths].sort(), count: r.count }))
             : undefined,
+          // Decides whether execution may upload a directory that gained files.
+          emptyAtPlan: part.emptyAtPlan ? [...part.emptyAtPlan].sort() : undefined,
           // Every upload and listing of the part goes through these paths.
           apiArchitecture: part.apiArchitecture,
           layoutSource: part.layoutSource,

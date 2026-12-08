@@ -10,7 +10,7 @@ const MAX_REPORTED_PATHS = 20;
 
 /** The guard's verdict for one directory. */
 export type HiddenGuardOutcome =
-  | { ok: true }
+  | { ok: true; emptyUpload?: true }
   | { ok: false; reason: 'hidden-files'; paths: string[]; count: number; copyable: boolean }
   | { ok: false; reason: 'hidden-check-incomplete'; detail: string };
 
@@ -118,7 +118,9 @@ export async function checkHiddenFiles(args: {
  * The guard for one directory a push is about to upload (spec U2–U5), shared
  * by planning (existing parts) and execution (parts created in this run, U7),
  * so both decide alike. An empty upload map is not read: the uploader sends
- * nothing for it, so no `reset: 1` can delete anything. Never throws: a
+ * nothing for it, so no `reset: 1` can delete anything. That pass says so
+ * (`emptyUpload`), because it holds only while the directory stays empty.
+ * Never throws: a
  * missing or unreadable local tree, a workspace escape or a throw out of
  * `read` is `hidden-check-incomplete` with a sanitized detail.
  *
@@ -138,7 +140,7 @@ export async function guardDirectoryForHidden(args: {
     await assertConfinedToWorkspace(args.baseDir, args.key);
     const dirAbs = path.resolve(args.baseDir, args.key);
     const upload = await uploadMapPaths(dirAbs, args.pushExcludePatterns);
-    if (upload.size === 0) { return { ok: true }; }
+    if (upload.size === 0) { return { ok: true, emptyUpload: true }; }
     const remote = await args.read();
     return await checkHiddenFiles({ remote, dirAbs, pushExcludePatterns: args.pushExcludePatterns, upload });
   } catch (error) {

@@ -386,6 +386,9 @@ async function guardHiddenFiles(args: {
   allowHiddenReplace?: (target: HiddenReplaceTarget) => Promise<boolean>;
   /** Filled with each `hidden-files` refusal the callback allowed. */
   replaced: { dir: DirectoryType; paths: string[]; count: number }[];
+  /** Filled with each kept directory the guard passed unread because its
+   *  upload map was empty. */
+  emptyAtPlan: DirectoryType[];
 }): Promise<DirectoryType[]> {
   const kept: DirectoryType[] = [];
   for (const dir of args.changedDirs) {
@@ -407,6 +410,7 @@ async function guardHiddenFiles(args: {
     });
     if (outcome.ok) {
       kept.push(dir);
+      if (outcome.emptyUpload === true) { args.emptyAtPlan.push(dir); }
       continue;
     }
     // Only a finished check that listed every offending path can be
@@ -787,6 +791,7 @@ export async function reconcile(
           );
           // Last, on what would really upload: a directory refused above is never read.
           const hiddenReplaced: { dir: DirectoryType; paths: string[]; count: number }[] = [];
+          const emptyAtPlan: DirectoryType[] = [];
           const changedDirs = layoutCheck !== undefined && layout !== undefined
             ? await guardHiddenFiles({
               check: layoutCheck,
@@ -803,6 +808,7 @@ export async function reconcile(
               partPath: configPart.path,
               allowHiddenReplace: options.allowHiddenReplace,
               replaced: hiddenReplaced,
+              emptyAtPlan,
             })
             : guardedDirs;
           const layoutFields = layout !== undefined
@@ -867,6 +873,7 @@ export async function reconcile(
               blockedDirectories: blockedDirs.length > 0 ? blockedDirs : undefined,
               ...(asnlibRefusalMessage !== undefined ? { asnlibRefusal: asnlibRefusalMessage } : {}),
               ...(hiddenReplaced.length > 0 ? { hiddenReplaced } : {}),
+              ...(emptyAtPlan.length > 0 ? { emptyAtPlan: [...emptyAtPlan].sort() } : {}),
               ...layoutFields,
               reason: reasons.join('; ')
             });

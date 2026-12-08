@@ -18,12 +18,13 @@ import type { VocareumClient } from '../../src/api/client';
 import type { DownloadFailure } from '../../src/api/content';
 import type { FileMap } from '../../src/types/api';
 import type { ServiceEvent } from '../../src/core/services/event-sink';
-import type { PushPlan, PushRequest } from '../../src/core/services/types';
+import type { PushIntent, PushPlan, PushRequest } from '../../src/core/services/types';
 import type { PublishResult } from '../../src/types/state';
 import type { LockedSession } from '../../src/core/session';
 import type { RootListing } from '../../src/core/course-architecture';
 import { NonInteractivePrompter } from '../../src/core/services/context';
 import { planPush, executePush } from '../../src/core/services/push-service';
+import { semanticFingerprint } from '../../src/core/services/plan-fingerprint';
 import { createPartLayoutResolver } from '../../src/core/part-layout';
 import { reconcile, type LayoutCheck } from '../../src/core/reconciler';
 import { hashFileMap } from '../../src/utils/files';
@@ -355,6 +356,46 @@ describe('push planning: the hidden-files guard refuses uploads that would delet
     expect(uploads).toEqual([]);
     expect(blocks(run.events)).toEqual([]);
     expect(run.result.success).toBe(true);
+  });
+
+  it('FW5: planned with an empty upload map, a file added before execute → not uploaded, failed, no stored value', async () => {
+    remote.p1.startercode = { 'a.py': '1', '.cred': 's' };
+    remote.p1.scripts = { 'run.sh': '1' };
+    await writeFiles('lab1/part1', { 'startercode/.gitkeep': '', 'scripts/run.sh': '2' });
+    // First push (no history): every directory is planned (Grok #3).
+    const config = makeConfig(['startercode', 'scripts'], undefined);
+    const events: ServiceEvent[] = [];
+    const ctx = context(config, events);
+    const req: PushRequest = { nonInteractive: true };
+    const p = await planPush(ctx, req);
+    expect(p.intent.assignments[0].parts[0].contentHashes).toHaveProperty('startercode');
+    expect(p.intent.assignments[0].parts[0].emptyAtPlan).toEqual(['startercode']);
+    // The marker decides what execution may upload, so it is identity (#15).
+    const withMarker = { assignments: [{ ...p.intent.assignments[0], parts: [{ ...p.intent.assignments[0].parts[0] }] }] } as PushIntent;
+    const without = { assignments: [{ ...p.intent.assignments[0], parts: [{ ...p.intent.assignments[0].parts[0], emptyAtPlan: undefined }] }] } as PushIntent;
+    expect(semanticFingerprint(withMarker)).not.toBe(semanticFingerprint(without));
+    expect(m.downloadContent).not.toHaveBeenCalledWith(
+      expect.anything(), expect.anything(), expect.anything(), 'p1', ['startercode'],
+      expect.anything(), expect.anything(), expect.anything(),
+    );
+
+    // While "Proceed with push?" waits, a file appears in the directory.
+    await writeFiles('lab1/part1', { 'startercode/new.py': 'x' });
+
+    let written: PublishHistory | undefined;
+    const session = {
+      applyConfigUpdate: vi.fn(async (u: { publish_history?: PublishHistory[] }) => { written = u.publish_history?.[0]; }),
+    } as unknown as LockedSession;
+    const result = await executePush(session, ctx, req, p);
+
+    expect(uploadedDirs()).toEqual(['p1/scripts']);
+    expect(result.success).toBe(false);
+    expect(result.failed).toEqual([expect.objectContaining({
+      type: 'file', id: key('startercode'), error: expect.stringMatching(/changed after.*planned.*push again/i),
+    })]);
+    expect(written?.status).toBe('failed');
+    expect(written?.content_state?.[key('startercode')]).toBeUndefined();
+    expect(written?.content_state?.[key('scripts')]).toBeDefined();
   });
 
   it('H13b: remote .gitkeep and a local .gitkeep, local edit elsewhere → refused (a push-excluded name never enters U)', async () => {

@@ -125,6 +125,10 @@ export interface PartAction {
    *  They stay in `changedDirectories` with their real hashes. Set by push
    *  planning only. */
   hiddenReplaced?: { dir: DirectoryType; paths: string[]; count: number }[];
+  /** Update only: planned directories the hidden-files guard passed without
+   *  reading Vocareum, because nothing in them would be uploaded. Execution
+   *  refuses one that has files by then (FW5). Sorted. Set by push planning only. */
+  emptyAtPlan?: DirectoryType[];
   /** The architecture whose paths this part's uploads use: configured, proven
    *  from the part's root, or the labtype guess. Set by push planning only. */
   apiArchitecture?: 'elite' | 'container';

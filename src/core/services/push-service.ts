@@ -897,6 +897,9 @@ export async function planPush(
               .map((r) => ({ dir: r.dir, paths: [...r.paths], count: r.count })),
           }
           : {}),
+        ...(partAction.emptyAtPlan !== undefined
+          ? { emptyAtPlan: [...partAction.emptyAtPlan].sort() }
+          : {}),
         apiArchitecture: layout.apiArchitecture,
         layoutSource: layout.layoutSource,
       });
@@ -1874,6 +1877,19 @@ export async function executePush(
               localDirPath,
               effectiveExcludePatterns,
             );
+            // Planned empty, the guard never read Vocareum's copy. A file
+            // added since (while "Proceed with push?" waited) would make this
+            // a reset:1 upload nobody checked for remote dot paths (FW5).
+            if (partIntent.emptyAtPlan?.includes(dir) === true && Object.keys(localFiles).length > 0) {
+              const message = `Not pushing ${dirKey}: it had no files to upload when this push was planned, so ` +
+                "Vocareum's copy was not checked for dot-named files; it has files now. The directory changed " +
+                'after the push was planned: push again to plan it with its current files.';
+              events.emit({ level: 'error', message });
+              result.failed.push({ type: 'file', id: dirKey, error: message });
+              result.success = false;
+              if (abortOnError) { shouldAbort = true; break assignmentLoop; }
+              continue;
+            }
             const deletePrefix = `${dir}/`;
             const plannedDeletePaths = partIntent.deletePaths?.filter(
               (deletePath) => deletePath.startsWith(deletePrefix),

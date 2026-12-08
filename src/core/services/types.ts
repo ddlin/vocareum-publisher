@@ -66,6 +66,10 @@ export interface PartIntent {
    *  the dot paths the upload deletes (spec C1) and their total `count`.
    *  Sorted by dir; in the fingerprint (AGENTS.md #15). */
   hiddenReplaced?: { dir: DirectoryType; paths: string[]; count: number }[];
+  /** Directories planned with an empty upload map, so the hidden-files guard
+   *  did not read Vocareum's copy. executePush refuses any that has files to
+   *  upload by then. Sorted; in the fingerprint (AGENTS.md #15). */
+  emptyAtPlan?: DirectoryType[];
   /** The API path family every read and upload of this part uses. Execution
    *  never resolves it again (spec "Push"). */
   apiArchitecture: 'elite' | 'container';
