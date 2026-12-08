@@ -70,40 +70,9 @@ async function danglingLinkTarget(p: string): Promise<string | undefined> {
 }
 
 /**
- * The resolved form of `startAbs` as a write would create it: the realpath of
- * its deepest existing ancestor plus the lexical tail below it. Dangling links
- * on the way are followed by hand, each relative target resolved against the
- * link's REAL parent directory, as the OS does. Throws on hop exhaustion (a
- * cycle) or any unexpected filesystem error.
- */
-async function followDanglingLinks(startAbs: string): Promise<string> {
-  let existing = startAbs;
-  const tail: string[] = [];
-  let hops = 0;
-  for (;;) {
-    try {
-      return path.join(await fs.realpath(existing), ...tail);
-    } catch {
-      const target = await danglingLinkTarget(existing);
-      if (target !== undefined) {
-        // ELOOP's limit, so a cycle stops here and the caller falls back.
-        if (++hops > MAX_LINK_HOPS) { throw new Error('too many links'); }
-        existing = path.isAbsolute(target)
-          ? target
-          : path.resolve(await fs.realpath(path.dirname(existing)), target);
-        continue;
-      }
-      const up = path.dirname(existing);
-      if (up === existing) { throw new Error('no existing ancestor'); }
-      tail.unshift(path.basename(existing));
-      existing = up;
-    }
-  }
-}
-
-/**
- * The realpath of the deepest existing ancestor of `startAbs` plus the lexical
- * tail below it, with no link following beyond what realpath does.
+ * The realpath of the deepest existing ancestor of `startAbs` plus the
+ * lexical tail below it, with no link following beyond what realpath does.
+ * `startAbs` may hold raw `..` segments; realpath resolves those it reaches.
  */
 async function walkUpRealpath(startAbs: string): Promise<string> {
   let existing = startAbs;
@@ -121,6 +90,42 @@ async function walkUpRealpath(startAbs: string): Promise<string> {
 }
 
 /**
+ * The resolved form of `startAbs` as a write would create it: the realpath of
+ * its deepest existing ancestor plus the lexical tail below it. Dangling links
+ * on the way are followed by hand. A relative target is joined RAW onto the
+ * link's real parent directory, as the OS does: `evil/../y` must follow `evil`
+ * before climbing, so the `..` is left for realpath, never cleaned up as text.
+ * After too many hops (a cycle) the point reached is judged by
+ * {@link walkUpRealpath}. Throws on an unexpected filesystem error.
+ */
+async function followDanglingLinks(startAbs: string): Promise<string> {
+  let existing = startAbs;
+  const tail: string[] = [];
+  let hops = 0;
+  for (;;) {
+    try {
+      return path.join(await fs.realpath(existing), ...tail);
+    } catch {
+      const target = await danglingLinkTarget(existing);
+      if (target !== undefined) {
+        // ELOOP's limit: judge where the cycle was reached, not the start.
+        if (++hops > MAX_LINK_HOPS) {
+          return walkUpRealpath([existing, ...tail].join(path.sep));
+        }
+        existing = path.isAbsolute(target)
+          ? target
+          : (await fs.realpath(path.dirname(existing))) + path.sep + target;
+        continue;
+      }
+      const up = path.dirname(existing);
+      if (up === existing) { throw new Error('no existing ancestor'); }
+      tail.unshift(path.basename(existing));
+      existing = up;
+    }
+  }
+}
+
+/**
  * True when writing or unlinking `relativePath` under the part directory would
  * land in a dot path once links are followed (P2): the deepest existing
  * ancestor of its parent, resolved, has a dot segment relative to the resolved
@@ -129,8 +134,8 @@ async function walkUpRealpath(startAbs: string): Promise<string> {
  * portion is judged, so a part under `.course/a1` is not hidden by its own
  * location. A dangling link on the way is followed by its link text, resolved
  * against the link's real directory, so a link to a dot path that does not
- * exist yet is hidden too. When that cannot be resolved (a cycle, an
- * unexpected error), the deepest existing ancestor plus the lexical tail is
+ * exist yet is hidden too. A cycle is judged where it was reached; on an
+ * unexpected error the deepest existing ancestor plus the lexical tail is
  * judged instead: a failed resolution never by itself makes a path ordinary.
  * A target resolving outside the part is left to the confinement checks
  * (`isPathConfinedToBase`); a missing base has nothing to follow.
@@ -152,7 +157,7 @@ export async function resolvesToHiddenTarget(partBaseAbs: string, relativePath: 
     resolved = await followDanglingLinks(parentAbs);
   } catch {
     // Pre-FW6 walk-up: the realpath of the deepest existing ancestor plus the
-    // lexical tail. A cycle inside `startercode -> .private` is still hidden.
+    // lexical tail, so an unexpected error never makes a path ordinary.
     resolved = await walkUpRealpath(parentAbs);
   }
   const rel = path.relative(baseReal, resolved);

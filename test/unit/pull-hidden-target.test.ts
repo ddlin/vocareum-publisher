@@ -218,6 +218,31 @@ describe('resolvesToHiddenTarget', () => {
     expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'asn1'), 'startercode/alias/key')).toBe(true);
   });
 
+  it('FW6: a dangling target with `..` after a link is resolved by the OS, not cleaned up as text', async () => {
+    // evil -> ../.hidden/deeper; alias -> evil/../y. The OS follows evil first,
+    // so `..` climbs out of .hidden/deeper: the real target is .hidden/y.
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/.hidden/deeper'), { recursive: true });
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/startercode'), { recursive: true });
+    await fs.symlink('../.hidden/deeper', path.join(workspaceRoot, 'asn1/startercode/evil'));
+    await fs.symlink('evil/../y', path.join(workspaceRoot, 'asn1/startercode/alias'));
+    expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'asn1'), 'startercode/alias/key')).toBe(true);
+  });
+
+  it('FW6: a cycle reached through a dangling link into a dot directory is judged where it was reached', async () => {
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/.p'), { recursive: true });
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/startercode'), { recursive: true });
+    await fs.symlink('d', path.join(workspaceRoot, 'asn1/.p/c'));
+    await fs.symlink('c', path.join(workspaceRoot, 'asn1/.p/d'));
+    await fs.symlink('../.p/c', path.join(workspaceRoot, 'asn1/startercode/alias'));
+    expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'asn1'), 'startercode/alias/key')).toBe(true);
+  });
+
+  it('FW6: a dangling link to a path outside the part is not hidden', async () => {
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/startercode'), { recursive: true });
+    await fs.symlink('../../.outside/x', path.join(workspaceRoot, 'asn1/startercode/out'));
+    expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'asn1'), 'startercode/out/key')).toBe(false);
+  });
+
   it('is false when the part base does not exist', async () => {
     expect(await resolvesToHiddenTarget(path.join(workspaceRoot, 'nope'), 'startercode/a.txt')).toBe(false);
   });
