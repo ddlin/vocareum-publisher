@@ -19,7 +19,7 @@ describe('zip diagnostics', () => {
       'quarantined',
     ]);
     expect(ZIP_NOT_USED_REASONS).toHaveLength(20);
-    expect([...DIRECTORY_BLOCKED_REASONS]).toEqual(['incomplete-pull', 'container-asnlib', 'layout-unverified']);
+    expect([...DIRECTORY_BLOCKED_REASONS]).toEqual(['incomplete-pull', 'container-asnlib', 'layout-unverified', 'hidden-files', 'hidden-check-incomplete']);
   });
 
   it('S43: no reason equals a registered diagnostic code', () => {

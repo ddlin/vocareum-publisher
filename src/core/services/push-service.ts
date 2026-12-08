@@ -38,7 +38,7 @@ import {
   PUSH_INCOMPLETE_MARKER,
   INCOMPLETE_PULL_MARKER,
 } from '../local-scan';
-import { calculateDirectoryHash, readFile as readTextFile } from '../../utils/files';
+import { calculateDirectoryHash, readFile as readTextFile, compileExcludedPathMatcher } from '../../utils/files';
 import { copyAssignment, getAssignment, updateAssignment } from '../../api/assignments';
 import { updateCourse } from '../../api/courses';
 import { getPart, updatePart } from '../../api/parts';
@@ -229,6 +229,7 @@ export function blockedDirectoryMessage(
   assignment: { path: string; name: string },
   partAction: Pick<PartAction, 'part' | 'asnlibRefusal'>,
   block: BlockedDirectory,
+  pushExcludePatterns: string[],
 ): string {
   const dirKey = path.join(assignment.path, partAction.part.path, block.dir);
   if (block.reason === 'container-asnlib') {
@@ -237,6 +238,36 @@ export function blockedDirectoryMessage(
       `Not pushing \`${dirKey}\`: this is a Container course, where \`asnlib\` holds aliases of ` +
       '`docs` and `data`. Uploading it could replace those aliases on Vocareum. ' +
       'vocgit refuses it until this is verified.';
+  }
+  if (block.reason === 'hidden-files') {
+    const paths = block.paths ?? [];
+    const more = (block.count ?? paths.length) - paths.length;
+    const list = paths.map((p) => `  ${p}`).join('\n') + (more > 0 ? `\n  and ${more} more` : '');
+    const isExcluded = compileExcludedPathMatcher(pushExcludePatterns);
+    // A file under .git/ or matching a push exclude is never uploaded, so
+    // copying it into the repository would not make the refusal go away.
+    const copyable = paths.filter((p) => {
+      const rel = p.replace(/\/$/, '');
+      return !rel.split('/').includes('.git') && !isExcluded(rel);
+    });
+    const options: string[] = [];
+    if (copyable.length > 0) {
+      options.push(`copy ${copyable.length === paths.length ? 'them' : 'the ones not under .git/ or excluded'} ` +
+        `into ${dirKey} in the repository`);
+    }
+    options.push("remove them in Vocareum's web interface");
+    options.push(`push with \`--replace-hidden ${dirKey}\` to delete them on purpose`);
+    return `Not pushing ${dirKey}: Vocareum holds dot-named files that this push would not re-send, ` +
+      `and uploading replaces the directory, so it would DELETE them:\n${list}\n` +
+      `To proceed: ${options.join('; or ')}.`;
+  }
+  if (block.reason === 'hidden-check-incomplete') {
+    const detail = block.detail ?? 'unknown';
+    const limit = /budget|limit|too many|MAX_DOWNLOAD/i.test(detail)
+      ? ' Raise `VOCAREUM_MAX_DOWNLOAD_FILES` and retry.' : ' Retry later.';
+    return `Not pushing ${dirKey}: vocgit could not finish checking Vocareum's copy for dot-named files ` +
+      `(${detail}), so it cannot tell whether uploading would delete any.${limit} ` +
+      `Or push with \`--replace-hidden ${dirKey}\` to replace the directory regardless.`;
   }
   if (block.reason === 'layout-unverified') {
     // Texts from the spec's "Push → Messages"; `detail` is already sanitized.
@@ -441,7 +472,7 @@ export async function planPush(
       for (const block of partAction.blockedDirectories ?? []) {
         events.emit({
           level: 'warn',
-          message: `Blocked (${block.reason}): ${blockedDirectoryMessage(action.assignment, partAction, block)}`,
+          message: `Blocked (${block.reason}): ${blockedDirectoryMessage(action.assignment, partAction, block, publishExcludePatterns(workingConfig))}`,
         });
       }
     }
@@ -1319,12 +1350,15 @@ export async function executePush(
       const blockedDirectories = partIntent.blockedDirectories ?? [];
       for (const block of blockedDirectories) {
         const dirKey = path.join(action.assignment.path, partAction.part.path, block.dir);
-        const message = blockedDirectoryMessage(action.assignment, partAction, block);
+        const message = blockedDirectoryMessage(action.assignment, partAction, block, publishExcludePatterns(workingConfig));
         events.emit({
           level: 'error',
           code: 'directory_blocked',
           message,
-          data: { part_id: partId, directory: block.dir, reason: block.reason },
+          data: {
+            part_id: partId, directory: block.dir, reason: block.reason,
+            ...(block.reason === 'hidden-files' ? { paths: block.paths ?? [], count: block.count ?? 0 } : {}),
+          },
         });
         result.failed.push({ type: 'file', id: dirKey, error: message });
         result.success = false;
@@ -1546,7 +1580,7 @@ export async function executePush(
           const markedKey = path.join(action.assignment.path, partAction.part.path, dir);
           if (lastHistory?.content_state?.[markedKey] === INCOMPLETE_PULL_MARKER) {
             const block: BlockedDirectory = { dir, reason: 'incomplete-pull' };
-            const message = blockedDirectoryMessage(action.assignment, partAction, block);
+            const message = blockedDirectoryMessage(action.assignment, partAction, block, publishExcludePatterns(workingConfig));
             events.emit({
               level: 'error',
               code: 'directory_blocked',

@@ -127,4 +127,15 @@ describe('semanticFingerprint', () => {
     expect(semanticFingerprint(a)).not.toBe(semanticFingerprint(b));
     expect(semanticFingerprint(a)).not.toBe(semanticFingerprint(c));
   });
+
+  it("fingerprint changes when a hidden-files block's paths change", () => {
+    const mk = (paths: string[], count: number): PushIntent => {
+      const i: PushIntent = JSON.parse(JSON.stringify(base));
+      i.assignments[0].parts[0].blockedDirectories = [{ dir: 'startercode', reason: 'hidden-files', paths, count }];
+      return i;
+    };
+    expect(semanticFingerprint(mk(['.env'], 1))).not.toBe(semanticFingerprint(mk(['.npmrc'], 1)));
+    expect(semanticFingerprint(mk(['.env'], 1))).not.toBe(semanticFingerprint(mk(['.env'], 2)));
+    expect(semanticFingerprint(mk(['.env'], 1))).toBe(semanticFingerprint(mk(['.env'], 1)));
+  });
 });

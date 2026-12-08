@@ -21,6 +21,7 @@ import type { PublishResult } from '../../src/types/state';
 import type { LockedSession } from '../../src/core/session';
 import { NonInteractivePrompter } from '../../src/core/services/context';
 import { planPush, executePush } from '../../src/core/services/push-service';
+import { semanticFingerprint } from '../../src/core/services/plan-fingerprint';
 import { reconcile } from '../../src/core/reconciler';
 import { calculateDirectoryHash } from '../../src/utils/files';
 import { publishExcludePatterns, PUSH_INCOMPLETE_MARKER, INCOMPLETE_PULL_MARKER } from '../../src/core/local-scan';
@@ -243,7 +244,7 @@ interface Run {
   history: PublishHistory | undefined;
 }
 
-async function push(config: Config, req: PushRequest = {}): Promise<Run> {
+async function push(config: Config, req: PushRequest = {}, tamper?: (plan: PushPlan) => void): Promise<Run> {
   const events: ServiceEvent[] = [];
   const ctx = {
     persistedConfig: config,
@@ -256,6 +257,7 @@ async function push(config: Config, req: PushRequest = {}): Promise<Run> {
   };
   const fullReq: PushRequest = { nonInteractive: true, ...req };
   const plan = await planPush(ctx, fullReq);
+  tamper?.(plan);
   let history: PublishHistory | undefined;
   const session = {
     applyConfigUpdate: vi.fn(async (u: { publish_history?: PublishHistory[] }) => {
@@ -398,6 +400,27 @@ describe('S32a / push guard, recovered', () => {
       .toEqual([`/courses/${COURSE}/assignments/a1/parts/p1/files`]);
     expect(asnlibUploads()).toEqual([]);
     expect(after.result.success).toBe(true);
+  });
+});
+
+describe('U6: hidden-files block emit data', () => {
+  it('directory_blocked data carries paths and count for hidden-files', async () => {
+    const { config } = await changedAsnlibWorld();
+    rootBody = pagesOf(ELITE);
+    const run = await push(config, {}, (plan) => {
+      part(plan).blockedDirectories = [
+        { dir: 'startercode', reason: 'hidden-files', paths: ['.env', 'sub/.d/'], count: 2 },
+      ];
+      plan.semanticFingerprint = semanticFingerprint(plan.intent);
+    });
+    const [blocked] = blockedEvents(run.events);
+    expect(blocked).toMatchObject({
+      level: 'error',
+      code: 'directory_blocked',
+      data: { part_id: 'p1', directory: 'startercode', reason: 'hidden-files', paths: ['.env', 'sub/.d/'], count: 2 },
+    });
+    expect(blocked.message).toContain('.env');
+    expect(run.result.success).toBe(false);
   });
 });
 

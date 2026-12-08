@@ -84,7 +84,7 @@ export function semanticFingerprint(intent: PushIntent): string {
           blockedDirectories: part.blockedDirectories
             ? [...part.blockedDirectories]
               .sort((a, b) => a.dir.localeCompare(b.dir) || a.reason.localeCompare(b.reason))
-              .map((block) => ({ dir: block.dir, reason: block.reason, check: block.check, detail: block.detail }))
+              .map((block) => ({ dir: block.dir, reason: block.reason, check: block.check, detail: block.detail, paths: block.paths, count: block.count }))
             : undefined,
           // Every upload and listing of the part goes through these paths.
           apiArchitecture: part.apiArchitecture,

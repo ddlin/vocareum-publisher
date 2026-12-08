@@ -18,8 +18,12 @@ export interface BlockedDirectory {
   reason: DirectoryBlockedReason;
   /** `layout-unverified` only: which check refused it (picks the message). */
   check?: 'mismatch' | 'zip' | 'layout-unknown';
-  /** `layout-unverified` only: the sanitized reason shown in the message. */
+  /** `layout-unverified` and `hidden-check-incomplete`: the sanitized reason shown in the message. */
   detail?: string;
+  /** `hidden-files` only: the first 20 remote dot paths an upload would destroy, collapsed to their first dot segment. */
+  paths?: string[];
+  /** `hidden-files` only: the total number of such paths (may exceed `paths.length`). */
+  count?: number;
 }
 
 /**
