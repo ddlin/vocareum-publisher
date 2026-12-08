@@ -24,7 +24,9 @@ import type {
 import type { HistorySettingChange, HistoryFileChange, HistoryRubricChange, AssignmentSettings } from '../../types/config';
 import type { PublishResult, ReconciliationPlan, PartAction, BlockedDirectory } from '../../types/state';
 import { screenExcludedDeletes } from '../excluded-deletes';
-import { reconcile, displayPlan, type LayoutReadArgs, type LayoutVerifyArgs } from '../reconciler';
+import {
+  reconcile, displayPlan, type HiddenReplaceTarget, type LayoutReadArgs, type LayoutVerifyArgs,
+} from '../reconciler';
 import {
   createPartLayoutResolver, emitLayoutUnproven, type PartLayout, type PartLayoutResolver,
 } from '../part-layout';
@@ -331,6 +333,55 @@ export function blockedDirectoryMessage(
 }
 
 /**
+ * A `--replace-hidden` value or a workspace key in one comparable form:
+ * backslashes become `/`, `.` and `..` segments and repeated slashes are
+ * resolved (`path.posix.normalize`), and a leading `./` and trailing `/` are
+ * dropped. So `lab1\part1\startercode`, `./lab1/part1/startercode/` and the
+ * key a refusal message prints (`path.join`) all compare equal.
+ */
+function normaliseReplaceKey(value: string): string {
+  const normalised = path.posix.normalize(value.trim().replace(/\\/g, '/'));
+  if (normalised === '.') { return ''; }
+  return normalised.replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+/**
+ * True when one of the `--replace-hidden` values names this directory (spec
+ * C1): either the full key `<assignment>/<part>/<dir>`, compared after
+ * {@link normaliseReplaceKey} on both sides, or a bare directory name (no
+ * `/` once normalised), which names that directory in every part in scope. A
+ * partial key such as `<part>/<dir>` names nothing.
+ *
+ * @param values - The flag's values, already split on commas
+ * @param assignmentPath - The assignment's `path` in vocareum.yaml
+ * @param partPath - The part's `path` in vocareum.yaml
+ * @param dir - The content directory
+ * @returns whether any value names the directory
+ */
+export function matchesReplaceHidden(
+  values: readonly string[],
+  assignmentPath: string,
+  partPath: string,
+  dir: DirectoryType,
+): boolean {
+  const full = normaliseReplaceKey(`${assignmentPath}/${partPath}/${dir}`);
+  return values.some((value) => {
+    const v = normaliseReplaceKey(value);
+    if (v === '') { return false; }
+    return v.includes('/') ? v === full : v === dir;
+  });
+}
+
+/** The question an interactive `--replace-hidden` asks before deleting remote dot paths. */
+function replaceHiddenPrompt(target: HiddenReplaceTarget): string {
+  const more = target.count - target.paths.length;
+  const list = target.paths.map((p) => `  ${p}`).join('\n') + (more > 0 ? `\n  and ${more} more` : '');
+  return `${target.dirKey}: Vocareum holds dot-named files that this push would not re-send. ` +
+    `Uploading replaces the directory, so it would DELETE them:\n${list}\n` +
+    'Delete them and upload (--replace-hidden)?';
+}
+
+/**
  * The `directory_blocked` data for one refused directory: the same shape from
  * the plan's block pass and from the after-creation guard (spec U6, U7).
  */
@@ -457,6 +508,18 @@ export async function planPush(
     ...args, client: ctx.client, courseId, events, timeoutMs: zipTimeoutMs,
   });
 
+  // --replace-hidden (C1): only a value naming the directory allows it. An
+  // unattended run (--non-interactive, --json, CI: req.nonInteractive) and a
+  // dry run take the flag as the answer; an interactive run asks, default no.
+  const replaceValues = req.replaceHidden ?? [];
+  const allowHiddenReplace = replaceValues.length > 0
+    ? async (target: HiddenReplaceTarget): Promise<boolean> => {
+      if (!matchesReplaceHidden(replaceValues, target.assignmentPath, target.partPath, target.dir)) { return false; }
+      if (req.nonInteractive === true || req.dryRun === true) { return true; }
+      return ctx.prompter.confirm(replaceHiddenPrompt(target), false);
+    }
+    : undefined;
+
   const reconPlan = await reconcile(workingConfig, ctx.client, lastHistory, {
     forceAll: req.forceAll,
     onMissingId: req.onMissingId,
@@ -467,8 +530,41 @@ export async function planPush(
     // of the whole course, even when --assignment selects only the new one.
     asnlibGuard: { courseAssignments: effectiveConfig.assignments },
     layoutCheck: { resolver, verify, readRemote, pushExcludePatterns },
+    ...(allowHiddenReplace !== undefined ? { allowHiddenReplace } : {}),
   });
   emitLayoutUnproven(events, resolver);
+
+  // A value that names nothing push planned to upload on an existing part is
+  // a typo or a created part (never replaced, U7): say so rather than ignore it.
+  // A planned directory refused for another reason still counts as named, so
+  // its own refusal is what the user sees.
+  if (replaceValues.length > 0) {
+    const planned: Array<{ assignmentPath: string; partPath: string; dir: DirectoryType }> = [];
+    for (const action of reconPlan.assignments) {
+      if (action.type !== 'update') { continue; }
+      for (const partAction of action.parts) {
+        if (partAction.type !== 'update') { continue; }
+        const dirs = [
+          ...(partAction.changedDirectories ?? []),
+          ...(partAction.blockedDirectories ?? []).map((block) => block.dir),
+        ];
+        for (const dir of dirs) {
+          planned.push({ assignmentPath: action.assignment.path, partPath: partAction.part.path, dir });
+        }
+      }
+    }
+    const unmatched = replaceValues.filter((value) => !planned.some(
+      (t) => matchesReplaceHidden([value], t.assignmentPath, t.partPath, t.dir),
+    ));
+    if (unmatched.length > 0) {
+      throw new UsageError(
+        `--replace-hidden ${unmatched.map((v) => `"${v}"`).join(', ')} matched no directory this push plans ` +
+        'to upload on an existing part. Name it as the refusal message does (<assignment>/<part>/<dir>) or by ' +
+        'its bare directory name, for a directory with local changes. A part created by this push is never ' +
+        'replaced: push again once it exists.',
+      );
+    }
+  }
 
   if (assignmentFilters.length > 0 || partFilters.length > 0) {
     reconPlan.orphanedInVocareum = [];
@@ -516,6 +612,15 @@ export async function planPush(
         events.emit({
           level: 'warn',
           message: `Blocked (${block.reason}): ${blockedDirectoryMessage(action.assignment, partAction, block, publishExcludePatterns(workingConfig))}`,
+        });
+      }
+      // An allowed replacement is shown the same way, before "Proceed with push?".
+      for (const replaced of partAction.hiddenReplaced ?? []) {
+        const dirKey = path.join(action.assignment.path, partAction.part.path, replaced.dir);
+        events.emit({
+          level: 'warn',
+          message: `Replacing dot-named files in ${dirKey} (--replace-hidden): uploading deletes them on Vocareum:\n` +
+            replaced.paths.map((p) => `  ${p}`).join('\n'),
         });
       }
     }
@@ -745,6 +850,13 @@ export async function planPush(
           : {}),
         ...(partAction.guardAfterCreate !== undefined
           ? { guardAfterCreate: [...partAction.guardAfterCreate].sort() }
+          : {}),
+        ...(partAction.hiddenReplaced !== undefined
+          ? {
+            hiddenReplaced: [...partAction.hiddenReplaced]
+              .sort((a, b) => a.dir.localeCompare(b.dir))
+              .map((r) => ({ dir: r.dir, paths: [...r.paths] })),
+          }
           : {}),
         apiArchitecture: layout.apiArchitecture,
         layoutSource: layout.layoutSource,

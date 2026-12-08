@@ -178,6 +178,19 @@ export interface LayoutCheck {
   pushExcludePatterns: string[];
 }
 
+/** A `hidden-files` refusal on an existing part that `--replace-hidden` may allow (spec C1). */
+export interface HiddenReplaceTarget {
+  /** Workspace key, `path.join(assignmentPath, partPath, dir)`: the key the refusal message prints. */
+  dirKey: string;
+  assignmentPath: string;
+  partPath: string;
+  dir: DirectoryType;
+  /** The first 20 offending dot paths, collapsed (as in the refusal). */
+  paths: string[];
+  /** How many offending dot paths there are in all. */
+  count: number;
+}
+
 /** A part of the destination course whose root can be listed. */
 interface EvidencePart {
   assignmentId: string;
@@ -370,6 +383,9 @@ async function guardHiddenFiles(args: {
   baseDir: string;
   assignmentPath: string;
   partPath: string;
+  allowHiddenReplace?: (target: HiddenReplaceTarget) => Promise<boolean>;
+  /** Filled with each `hidden-files` refusal the callback allowed. */
+  replaced: { dir: DirectoryType; paths: string[] }[];
 }): Promise<DirectoryType[]> {
   const kept: DirectoryType[] = [];
   for (const dir of args.changedDirs) {
@@ -392,6 +408,30 @@ async function guardHiddenFiles(args: {
     if (outcome.ok) {
       kept.push(dir);
       continue;
+    }
+    // Only a finished check that listed every offending path can be
+    // overridden (C1): an incomplete one does not know what it would delete.
+    if (outcome.reason === 'hidden-files' && args.allowHiddenReplace !== undefined) {
+      let allowed = false;
+      try {
+        allowed = await args.allowHiddenReplace({
+          dirKey: path.join(args.assignmentPath, args.partPath, dir),
+          assignmentPath: args.assignmentPath,
+          partPath: args.partPath,
+          dir,
+          paths: [...outcome.paths],
+          count: outcome.count,
+        });
+      } catch {
+        // A prompt that fails is not consent: the directory stays refused.
+        allowed = false;
+      }
+      if (allowed) {
+        // Its real hash stays in dirHashes: the plan reflects the upload (#15).
+        kept.push(dir);
+        args.replaced.push({ dir, paths: [...outcome.paths] });
+        continue;
+      }
     }
     delete args.dirHashes[dir];
     args.blocked.push(outcome.reason === 'hidden-files'
@@ -442,6 +482,13 @@ export async function reconcile(
      * The asnlib guard reads its root evidence from the same resolver.
      */
     layoutCheck?: LayoutCheck;
+    /**
+     * Consulted for each `hidden-files` refusal on an existing part, and for
+     * nothing else (spec C1, H11b): true lets the directory upload and records
+     * it in `PartAction.hiddenReplaced`. Only push sets this, for
+     * `--replace-hidden`. Never called for a part created in this run.
+     */
+    allowHiddenReplace?: (target: HiddenReplaceTarget) => Promise<boolean>;
   } = {}
 ): Promise<ReconciliationPlan> {
   const events: EventSink = options.events ?? new LoggerEventSink();
@@ -739,6 +786,7 @@ export async function reconcile(
             asnlibKey,
           );
           // Last, on what would really upload: a directory refused above is never read.
+          const hiddenReplaced: { dir: DirectoryType; paths: string[] }[] = [];
           const changedDirs = layoutCheck !== undefined && layout !== undefined
             ? await guardHiddenFiles({
               check: layoutCheck,
@@ -753,6 +801,8 @@ export async function reconcile(
               baseDir,
               assignmentPath: configAssignment.path,
               partPath: configPart.path,
+              allowHiddenReplace: options.allowHiddenReplace,
+              replaced: hiddenReplaced,
             })
             : guardedDirs;
           const layoutFields = layout !== undefined
@@ -816,6 +866,7 @@ export async function reconcile(
               rubricReadFailed,
               blockedDirectories: blockedDirs.length > 0 ? blockedDirs : undefined,
               ...(asnlibRefusalMessage !== undefined ? { asnlibRefusal: asnlibRefusalMessage } : {}),
+              ...(hiddenReplaced.length > 0 ? { hiddenReplaced } : {}),
               ...layoutFields,
               reason: reasons.join('; ')
             });

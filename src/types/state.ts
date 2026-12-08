@@ -115,6 +115,11 @@ export interface PartAction {
    *  hidden-files guard on each after the template copy and before its
    *  upload (spec U7). Set by push planning only. */
   guardAfterCreate?: DirectoryType[];
+  /** Update only: directories whose `hidden-files` refusal the user allowed
+   *  with `--replace-hidden` (spec C1), each with the reported dot paths the
+   *  upload will delete. They stay in `changedDirectories` with their real
+   *  hashes. Set by push planning only. */
+  hiddenReplaced?: { dir: DirectoryType; paths: string[] }[];
   /** The architecture whose paths this part's uploads use: configured, proven
    *  from the part's root, or the labtype guess. Set by push planning only. */
   apiArchitecture?: 'elite' | 'container';

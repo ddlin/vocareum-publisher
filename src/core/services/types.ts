@@ -16,6 +16,13 @@ export interface PushRequest {
    * omit this so exact delete paths are captured before confirmation.
    */
   deferDeleteResolution?: boolean;
+  /**
+   * `--replace-hidden` values (spec C1): `<assignment>/<part>/<dir>` keys or
+   * bare directory names whose `hidden-files` refusal on an existing part may
+   * proceed. A value that names no directory planned for upload on an
+   * existing part is a usage error.
+   */
+  replaceHidden?: string[];
 }
 export interface PullRequest {
   batch?: boolean; nonInteractive?: boolean; skipContent?: boolean;
@@ -55,6 +62,10 @@ export interface PartIntent {
    *  remote dot paths after the template copy, before uploading (spec U7).
    *  Sorted; in the fingerprint (AGENTS.md #15): the marker, not a result. */
   guardAfterCreate?: DirectoryType[];
+  /** Directories whose `hidden-files` refusal `--replace-hidden` allowed, with
+   *  the dot paths the upload deletes (spec C1). Sorted by dir; in the
+   *  fingerprint (AGENTS.md #15). */
+  hiddenReplaced?: { dir: DirectoryType; paths: string[] }[];
   /** The API path family every read and upload of this part uses. Execution
    *  never resolves it again (spec "Push"). */
   apiArchitecture: 'elite' | 'container';
