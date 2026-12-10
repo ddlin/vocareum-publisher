@@ -58,6 +58,14 @@ inputs:
     description: 'Delete files from Vocareum not in Git (experimental)'
     required: false
     default: 'false'
+  replace-hidden:
+    description: >-
+      Directories whose dot-named files on Vocareum push may delete
+      (--replace-hidden): `<assignment>/<part>/<dir>` keys as push prints
+      them, or a bare directory name for every part. Comma-separated or one
+      per line. Empty (the default) deletes none: push refuses a directory
+      that would lose remote dot-named files.
+    required: false
   auto-commit:
     description: 'Ignored in CI/CD (auto-commit causes state drift); kept for compatibility.'
     required: false
@@ -99,6 +107,7 @@ runs:
         PART: ${{ inputs.part }}
         FORCE_ALL: ${{ inputs.force-all }}
         SYNC_DELETES: ${{ inputs.sync-deletes }}
+        REPLACE_HIDDEN: ${{ inputs.replace-hidden }}
         AUTO_COMMIT: ${{ inputs.auto-commit }}
         VERBOSE: ${{ inputs.verbose }}
         # Credentials passed as env (preferred over flags, which leak in process listings).
@@ -118,6 +127,13 @@ runs:
         [ "${VERBOSE}" = "true" ] && ARGS+=(--verbose)
         [ -n "${ASSIGNMENT}" ] && ARGS+=(--assignment "${ASSIGNMENT}")
         [ -n "${PART}" ] && ARGS+=(--part "${PART}")
+        # One per line or comma-separated: lines become commas, and the CLI
+        # splits on commas, trims and drops empty values. A blank input
+        # passes nothing, so no directory is replaced by default.
+        REPLACE_HIDDEN_CSV="$(printf '%s' "${REPLACE_HIDDEN:-}" | tr '\r\n' ',,' | sed -e 's/,,*/,/g' -e 's/^,//' -e 's/,$//')"
+        if [ -n "${REPLACE_HIDDEN_CSV//[[:space:],]/}" ]; then
+          ARGS+=(--replace-hidden "${REPLACE_HIDDEN_CSV}")
+        fi
         if [ "${AUTO_COMMIT}" = "true" ]; then
           echo "::warning::auto-commit is ignored in CI/CD (causes state drift); commit vocareum.yaml locally instead."
         fi

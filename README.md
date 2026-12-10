@@ -691,7 +691,17 @@ jobs:
           non-interactive: true
 ```
 
-Supported action inputs (`action.yml`): `config-file`, `root` (workspace root, default `.`), `api-key`, `auth`, `client-id`, `client-secret`, `dry-run`, `non-interactive`, `assignment`, `part`, `force-all`, `sync-deletes`, `auto-commit` (ignored in CI), `verbose`. Output: `success`. Requires Node.js (GitHub-hosted runners include it). `api-key` is optional — omit it when using `auth: oauth`.
+**Replacing remote dot-named files from CI.** When push refuses a directory because Vocareum holds dot-named files the upload would delete (see "Push and dot-named files"), `replace-hidden` passes `--replace-hidden` to delete them on purpose. List the keys the refusal prints, comma-separated or one per line; leave it empty (the default) to keep the refusal. Remove the input again once the run has gone through, so a later dotfile on Vocareum is not deleted unseen.
+
+```yaml
+        with:
+          api-key: ${{ secrets.VOCAREUM_API_KEY }}
+          replace-hidden: |
+            lab1/part1/startercode
+            lab2/part1/scripts
+```
+
+Supported action inputs (`action.yml`): `config-file`, `root` (workspace root, default `.`), `api-key`, `auth`, `client-id`, `client-secret`, `dry-run`, `non-interactive`, `assignment`, `part`, `force-all`, `sync-deletes`, `replace-hidden`, `auto-commit` (ignored in CI), `verbose`. Output: `success`. Requires Node.js (GitHub-hosted runners include it). `api-key` is optional — omit it when using `auth: oauth`.
 
 ## Directory Structure
 

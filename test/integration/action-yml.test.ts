@@ -8,8 +8,10 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'fs';
+import { readFileSync, writeFileSync, mkdtempSync, chmodSync, rmSync } from 'fs';
 import { join } from 'path';
+import { tmpdir } from 'os';
+import { spawnSync } from 'child_process';
 import * as yaml from 'js-yaml';
 
 const ACTION_YML = join(__dirname, '../../action.yml');
@@ -93,6 +95,7 @@ describe('action.yml — declared inputs', () => {
     'sync-deletes',
     'auto-commit',
     'verbose',
+    'replace-hidden',
   ] as const;
 
   it('declares all expected inputs', () => {
@@ -147,6 +150,71 @@ describe('action.yml — input wiring to push step env', () => {
 
   it('wires root to WORKSPACE_ROOT', () => {
     expect(pushStep!.env?.['WORKSPACE_ROOT']).toContain('inputs.root');
+  });
+
+  it('wires replace-hidden to REPLACE_HIDDEN', () => {
+    expect(pushStep!.env?.['REPLACE_HIDDEN']).toContain('inputs.replace-hidden');
+  });
+
+  it('replace-hidden has no default (off unless set)', () => {
+    expect(action.inputs['replace-hidden'].default).toBeUndefined();
+    expect(action.inputs['replace-hidden'].required).toBe(false);
+  });
+});
+
+/**
+ * Runs the push step's real script with a stub `vocgit` that records its
+ * arguments, so the flag mapping is tested as bash executes it.
+ */
+describe('action.yml — push step passes --replace-hidden', () => {
+  const pushStep = action.runs.steps.find(s => s.id === 'push')!;
+
+  function runPushStep(replaceHidden: string): string[] {
+    const dir = mkdtempSync(join(tmpdir(), 'action-yml-'));
+    try {
+      const argsFile = join(dir, 'args');
+      const stub = join(dir, 'vocgit');
+      writeFileSync(stub, `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${argsFile}"\n`);
+      chmodSync(stub, 0o755);
+      const res = spawnSync('bash', ['-c', pushStep.run!], {
+        env: {
+          PATH: `${dir}:${process.env.PATH ?? ''}`,
+          GITHUB_OUTPUT: join(dir, 'out'),
+          CONFIG_FILE: 'vocareum.yaml', WORKSPACE_ROOT: '.', DRY_RUN: 'false', NON_INTERACTIVE: 'true',
+          ASSIGNMENT: '', PART: '', FORCE_ALL: 'false', SYNC_DELETES: 'false', AUTO_COMMIT: 'false',
+          VERBOSE: 'false', REPLACE_HIDDEN: replaceHidden,
+        },
+        encoding: 'utf8',
+      });
+      expect(res.status, res.stderr).toBe(0);
+      return readFileSync(argsFile, 'utf8').split('\n').filter((l) => l.length > 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const replaceArgs = (args: string[]): string[] =>
+    args.flatMap((a, i) => (a === '--replace-hidden' ? [args[i + 1]] : []));
+
+  it('empty or blank input passes no --replace-hidden', () => {
+    expect(runPushStep('')).not.toContain('--replace-hidden');
+    expect(runPushStep('  \n \n')).not.toContain('--replace-hidden');
+  });
+
+  it('a single key is passed as given', () => {
+    expect(replaceArgs(runPushStep('lab1/part1/startercode'))).toEqual(['lab1/part1/startercode']);
+  });
+
+  it('a comma-separated list is passed as one value for the CLI to split', () => {
+    expect(replaceArgs(runPushStep('lab1/part1/startercode, scripts'))).toEqual(['lab1/part1/startercode, scripts']);
+  });
+
+  it('a multi-line block (one per line, trailing newline) becomes a comma-separated value', () => {
+    expect(replaceArgs(runPushStep('lab1/part1/startercode\nscripts\n'))).toEqual(['lab1/part1/startercode,scripts']);
+  });
+
+  it('a value with spaces or shell characters stays one argument', () => {
+    expect(replaceArgs(runPushStep('My Lab/part 1/startercode;$(x)'))).toEqual(['My Lab/part 1/startercode;$(x)']);
   });
 });
 
