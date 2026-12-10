@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-10
+
 ### Added
 - **Dot-named files guard on push.** Before a directory is uploaded (its first
   chunk clears the directory), push reads Vocareum's copy including dot-named
