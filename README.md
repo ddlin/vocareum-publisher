@@ -423,6 +423,8 @@ The refusal lists the paths (`directory_blocked`, reason `hidden-files`) and off
 
 `--replace-hidden` does not apply to a check that could not finish. If vocgit cannot read Vocareum's copy completely (`directory_blocked`, reason `hidden-check-incomplete`), it cannot know whether dot paths exist, so it refuses regardless. The message names the cause; raise `VOCAREUM_MAX_DOWNLOAD_FILES` only when too many files is the cause (the 500 MiB total byte limit cannot be raised), or retry later. A part whose layout is `unproven` refuses this way every changed directory that has something to upload (one with nothing to upload is not checked). A directory whose stored hash is not trusted may be refused first for another reason (`layout-unverified`), before this check runs.
 
+A directory that had nothing to upload when the push was planned is not read. If it gains files before the upload (for example while "Proceed with push?" waits), push refuses it (`directory_blocked`, reason `changed-since-plan`) rather than upload it unchecked; push again to plan it with its current files.
+
 The cost is one zip read of Vocareum's copy per directory that uploads (this does not depend on `VOCAREUM_PULL_ZIP`).
 
 **Parts created from a template in this push.** The template copy can carry dotfiles of its own. After the copy, vocgit lists the new part's root once to learn its layout, then runs the same check on each directory before uploading. A refusal there asks you to push again now that the part exists; `--replace-hidden` does not apply to a part created in the same run.

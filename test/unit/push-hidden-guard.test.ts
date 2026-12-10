@@ -386,9 +386,11 @@ describe('push planning: the hidden-files guard refuses uploads that would delet
     const session = {
       applyConfigUpdate: vi.fn(async (u: { publish_history?: PublishHistory[] }) => { written = u.publish_history?.[0]; }),
     } as unknown as LockedSession;
+    events.length = 0;
     const result = await executePush(session, ctx, req, p);
 
     expect(uploadedDirs()).toEqual(['p1/scripts']);
+    expect(blocks(events)).toEqual([{ part_id: 'p1', directory: 'startercode', reason: 'changed-since-plan' }]);
     expect(result.success).toBe(false);
     expect(result.failed).toEqual([expect.objectContaining({
       type: 'file', id: key('startercode'), error: expect.stringMatching(/changed after.*planned.*push again/i),

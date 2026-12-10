@@ -18,6 +18,14 @@ describe('hidden-files refusal messages (U6)', () => {
     expect(msg).toContain(`--replace-hidden ${key}`);
   });
 
+  it('FW5: changed-since-plan names the key, says why and asks for a new push, without --replace-hidden', () => {
+    const msg = blockedDirectoryMessage(assignment, partAction, { dir: 'startercode', reason: 'changed-since-plan' });
+    expect(msg).toContain(`Not pushing ${key}`);
+    expect(msg).toMatch(/no files to upload when this push was planned/);
+    expect(msg).toMatch(/push again/);
+    expect(msg).not.toContain('--replace-hidden');
+  });
+
   it('H13b: a .git/ path never offers copying', () => {
     const msg = blockedDirectoryMessage(
       assignment, partAction,

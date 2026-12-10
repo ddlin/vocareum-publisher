@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chunk clears the directory), push reads Vocareum's copy including dot-named
   files and refuses the directory if it holds dot paths the upload would delete.
   This is a new refusal: `directory_blocked` (exit 6, `partial`) with reasons
-  `hidden-files` (lists the paths) and `hidden-check-incomplete` (the read could
-  not finish). It runs for every uploading directory, trusted or not, and costs
+  `hidden-files` (lists the paths), `hidden-check-incomplete` (the read could
+  not finish) and `changed-since-plan` (a directory planned with nothing to
+  upload gained files before its upload, so it was never checked). It runs for every uploading directory, trusted or not, and costs
   one zip read per uploaded directory. See "Push and dot-named files" in the README.
 - **`--replace-hidden <dirs>`** allows push to delete the remote dot paths of the
   named directories (`<assignment>/<part>/<dir>`, or a bare directory name for
