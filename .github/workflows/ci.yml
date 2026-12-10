@@ -41,7 +41,7 @@ jobs:
           set -euo pipefail
           npm run build
           node dist/index.js push --help > push-help.txt
-          for flag in --config --root --non-interactive --dry-run --force-all --sync-deletes --verbose --assignment --part; do
+          for flag in --config --root --non-interactive --dry-run --force-all --sync-deletes --verbose --assignment --part --replace-hidden; do
             if ! grep -q -- "${flag}" push-help.txt; then
               echo "::error::Local CLI does not support '${flag}', but action.yml passes it."
               exit 1
@@ -77,6 +77,15 @@ jobs:
             if ! grep -q -- "${flag}" push-help.txt; then
               echo "::error::Published vocareum-publisher does not support '${flag}', but action.yml passes it. Publish the matching CLI version before tagging this action."
               exit 1
+            fi
+          done
+          # Passed only when its input is set, so a CLI that predates it still
+          # runs every workflow that leaves the input empty. The release commit
+          # skips this step (its version is not on npm yet) and the published
+          # release must then support it before the tag moves.
+          for flag in --replace-hidden; do
+            if ! grep -q -- "${flag}" push-help.txt; then
+              echo "::warning::Published vocareum-publisher does not support '${flag}' yet; the action's matching input fails until the next release is published."
             fi
           done
       - name: Resolve and execute the composite action

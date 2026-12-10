@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absolute path or a value with a `..` segment. `--dry-run` accepts the flag
   without asking. It never applies to `hidden-check-incomplete` or to a part
   created in the same run.
+- **Action input `replace-hidden`** passes `--replace-hidden` from a workflow:
+  directory keys, comma-separated or one per line. Empty by default, which
+  passes nothing.
 - **`symlink_skipped` reason `hidden_target`**: pull skipped a write or unlink
   that would go through a link (dangling links included) into a dot-named path.
   The directory stays unsynced (import marks `incomplete-pull`; a content pull
