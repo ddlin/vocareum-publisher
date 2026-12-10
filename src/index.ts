@@ -263,6 +263,11 @@ Examples:
   });
 
 const collectFlag = (value: string, acc: string[]): string[] => { acc.push(value); return acc; };
+/** Repeatable and comma-separated: `--x a,b --x c` → [a, b, c]; blanks dropped. */
+const collectCsvFlag = (value: string, acc: string[]): string[] => {
+  acc.push(...value.split(',').map((v) => v.trim()).filter((v) => v.length > 0));
+  return acc;
+};
 
 // Pull command - handle orphaned assignments
 const pullCmd = program
@@ -398,6 +403,7 @@ const pushCmd = program
   .option('--part <path>', 'Push specific part only (requires --assignment)')
   .option('--force-all', 'Re-upload all content (ignore change detection)')
   .option('--sync-deletes', 'Delete remote files not in local (experimental)')
+  .option('--replace-hidden <dirs>', 'Allow push to replace dot-named files on Vocareum in these directories', collectCsvFlag, [])
   .option('--on-missing-id <mode>', 'When assignment_id is null: skip or abort', 'skip')
   .option('--abort-on-error', 'Stop immediately on first error')
   .option('--auto-commit', 'Auto-commit vocareum.yaml changes (local use only)')
@@ -436,6 +442,14 @@ Options explained:
   --force-all       Bypass change detection, re-upload everything
   --sync-deletes    Remove files from Vocareum that aren't in Git (careful!)
   --auto-commit     Commit vocareum.yaml after push (local dev only)
+  --replace-hidden <dirs>
+                    Uploading replaces a directory on Vocareum, so push refuses
+                    one whose dot-named files (.env, .git/, ...) it would delete.
+                    This flag allows it for the named directories: each value is
+                    <assignment>/<part>/<dir> (as the refusal prints it) or a bare
+                    directory name for every part; repeatable, comma-separated.
+                    Interactive runs ask first. Never applies to a part created
+                    by the same push, or to a check that could not finish.
 
   Push never uploads a directory that a pull left incomplete (marked
   incomplete-pull in publish_history): uploading clears the directory on
@@ -451,6 +465,7 @@ Examples:
   $ vocgit push --dry-run     # Preview without pushing
   $ vocgit push --assignment lab1  # Push only lab1
   $ vocgit push --force-all   # Re-upload everything
+  $ vocgit push --replace-hidden lab1/part1/startercode  # Delete its remote dotfiles on purpose
   $ vocgit push --non-interactive  # CI/CD mode (no prompts)
 `)
   .action(async (options: PublishCommandOptions) => {

@@ -152,6 +152,16 @@ describe('publishCommand option wiring', () => {
     expect(ctx.workspaceRoot).toBeTruthy();
   });
 
+  it('passes --replace-hidden values through to planPush (C1), and none as an empty list', async () => {
+    isCIMock.mockReturnValue(true);
+    await publishCommand({ config: 'vocareum.yaml', replaceHidden: ['lab1/part1/startercode', 'scripts'] });
+    expect(planPushMock.mock.calls[0][1].replaceHidden).toEqual(['lab1/part1/startercode', 'scripts']);
+
+    planPushMock.mockClear();
+    await publishCommand({ config: 'vocareum.yaml' });
+    expect(planPushMock.mock.calls[0][1].replaceHidden).toEqual([]);
+  });
+
   it('should fall back to config publish_options for onMissingId and abortOnError', async () => {
     isCIMock.mockReturnValue(false);
 

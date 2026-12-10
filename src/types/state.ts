@@ -18,8 +18,16 @@ export interface BlockedDirectory {
   reason: DirectoryBlockedReason;
   /** `layout-unverified` only: which check refused it (picks the message). */
   check?: 'mismatch' | 'zip' | 'layout-unknown';
-  /** `layout-unverified` only: the sanitized reason shown in the message. */
+  /** `layout-unverified` and `hidden-check-incomplete`: the sanitized reason shown in the message. */
   detail?: string;
+  /** `hidden-files` only: the first 20 remote dot paths an upload would destroy, collapsed to their first dot segment. */
+  paths?: string[];
+  /** `hidden-files` only: the total number of such paths (may exceed `paths.length`). */
+  count?: number;
+  /** `hidden-files` only: copying the remote files into the repository could
+   *  clear the refusal (none is under `.git/` or push-excluded), decided on
+   *  the uncollapsed remote paths. Picks the message's advice. */
+  copyable?: boolean;
 }
 
 /**
@@ -106,6 +114,21 @@ export interface PartAction {
    *    verified against Vocareum's copy (`check` says why).
    *  Never in `changedDirectories`. */
   blockedDirectories?: BlockedDirectory[];
+  /** Create only: the planned directories of a part this push creates, sorted.
+   *  The part has nothing to list at planning, so executePush runs the
+   *  hidden-files guard on each after the template copy and before its
+   *  upload (spec U7). Set by push planning only. */
+  guardAfterCreate?: DirectoryType[];
+  /** Update only: directories whose `hidden-files` refusal the user allowed
+   *  with `--replace-hidden` (spec C1), each with the reported dot paths the
+   *  upload will delete (the first 20, collapsed) and `count`, the total.
+   *  They stay in `changedDirectories` with their real hashes. Set by push
+   *  planning only. */
+  hiddenReplaced?: { dir: DirectoryType; paths: string[]; count: number }[];
+  /** Update only: planned directories the hidden-files guard passed without
+   *  reading Vocareum, because nothing in them would be uploaded. Execution
+   *  refuses one that has files by then (FW5). Sorted. Set by push planning only. */
+  emptyAtPlan?: DirectoryType[];
   /** The architecture whose paths this part's uploads use: configured, proven
    *  from the part's root, or the labtype guess. Set by push planning only. */
   apiArchitecture?: 'elite' | 'container';

@@ -32,6 +32,7 @@ const m = vi.hoisted(() => ({
   getPart: vi.fn(),
   listRubrics: vi.fn(),
   verifyDirectory: vi.fn(),
+  readRemoteDirectory: vi.fn(),
 }));
 
 vi.mock('../../src/api/courses', () => ({ getCourse: m.getCourse, updateCourse: vi.fn() }));
@@ -44,7 +45,9 @@ vi.mock('../../src/api/assignments', () => ({
 vi.mock('../../src/api/parts', () => ({ listParts: m.listParts, getPart: m.getPart, updatePart: vi.fn() }));
 vi.mock('../../src/api/rubrics', () => ({ listRubrics: m.listRubrics, createRubrics: vi.fn(), updateRubrics: vi.fn() }));
 // planPush binds the real verifier; reconcile tests pass their own `verify` spy.
-vi.mock('../../src/core/layout-verification', () => ({ verifyDirectory: m.verifyDirectory }));
+vi.mock('../../src/core/layout-verification', () => ({
+  verifyDirectory: m.verifyDirectory, readRemoteDirectory: m.readRemoteDirectory,
+}));
 
 const ELITE: RootListing = { rawPages: [['resource/', 'work/']], complete: true };
 const CONTAINER: RootListing = { rawPages: [['resource/', 'voc/', 'work/']], complete: true };
@@ -59,6 +62,8 @@ let roots: Record<string, RootListing | Error>;
 let lister: ReturnType<typeof vi.fn>;
 let resolver: PartLayoutResolver;
 let verify: ReturnType<typeof vi.fn>;
+/** The hidden-files guard's read: Vocareum holds no dot paths unless a test says so. */
+let readRemote: ReturnType<typeof vi.fn>;
 let outcomes: Record<string, VerifyOutcome>;
 let labtypes: Record<string, string>;
 
@@ -83,7 +88,9 @@ beforeEach(async () => {
     return r;
   });
   resolver = createPartLayoutResolver(lister as unknown as (a: string, p: string) => Promise<RootListing>);
-  verify = vi.fn(async (args: { dir: DirectoryType }) => outcomes[args.dir] ?? { verified: true });
+  verify = vi.fn(async (args: { dir: DirectoryType }) => outcomes[args.dir] ?? { verified: true, remotePaths: [] });
+  readRemote = vi.fn(async () => ({ ok: true, files: {} }));
+  m.readRemoteDirectory.mockResolvedValue({ ok: true, files: {} });
   m.getCourse.mockResolvedValue({ id: 'c1', name: 'Course' });
   m.getAssignment.mockImplementation(async (_c: unknown, _course: string, id: string) => ({ id, name: id, courseid: 'c1' }));
   m.getPart.mockImplementation(async (_c: unknown, _course: string, aid: string, pid: string) => (
@@ -152,7 +159,7 @@ async function run(config: Config, opts: { forceAll?: boolean } = {}): Promise<P
     workspaceRoot: root,
     forceAll: opts.forceAll,
     asnlibGuard: { courseAssignments: config.assignments },
-    layoutCheck: { resolver, verify: verify as never },
+    layoutCheck: { resolver, verify: verify as never, readRemote: readRemote as never, pushExcludePatterns: publishExcludePatterns(config) },
   });
   return plan.assignments[0].parts;
 }
@@ -307,7 +314,7 @@ describe('verification gate', () => {
     };
     verify.mockImplementation(async (args: { dir: DirectoryType }) => {
       if (args.dir === 'startercode') { await writeFiles('lab1/part1', { 'scripts/run.sh': 'echo 1' }); }
-      return { verified: true };
+      return { verified: true, remotePaths: [] };
     });
     const [action] = await run(makeConfig([{ path: 'part1', partId: 'p1', dirs: ['scripts', 'startercode'] }], history(state)));
     expect(verify.mock.calls.map((c) => (c[0] as { dir: string }).dir)).toEqual(['startercode']);
@@ -448,14 +455,14 @@ describe('verification gate', () => {
     remoteParts([['p1', '0']]);
     verify.mockImplementation(async (args: { dir: DirectoryType }) => {
       if (args.dir === 'scripts') { throw new Error('socket hang up https://bucket.s3.amazonaws.com/x?X-Amz-Signature=abc123'); }
-      return { verified: true };
+      return { verified: true, remotePaths: [] };
     });
     const config = makeConfig([{ path: 'part1', partId: 'p1', dirs: ['scripts', 'startercode'], name: 'New name' }], history({
       [key('part1', 'scripts')]: OTHER_HASH, [key('part1', 'startercode')]: OTHER_HASH,
     }), { syncSettings: true });
     const plan = await reconcile(config, client, config.publish_history?.[0], {
       workspaceRoot: root, asnlibGuard: { courseAssignments: config.assignments },
-      layoutCheck: { resolver, verify: verify as never },
+      layoutCheck: { resolver, verify: verify as never, readRemote: readRemote as never, pushExcludePatterns: publishExcludePatterns(config) },
     });
     expect(plan.assignments[0].type).toBe('update');
     const [action] = plan.assignments[0].parts;
@@ -544,6 +551,28 @@ describe('planPush layout wiring', () => {
       expect(args.pushExcludePatterns).toContain('*.log');
       // The plan lists the block before any prompt.
       expect(events.some((e) => e.level === 'warn' && /^Blocked \(layout-unverified\): Not pushing .*does not match/.test(e.message ?? ''))).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('planPush binds the hidden-files guard read to the client, course, events and VOCAREUM_ZIP_TIMEOUT_MS', async () => {
+    await writeFiles('lab1/part1', { 'scripts/run.sh': 'echo 1' });
+    roots.p1 = ELITE;
+    remoteParts([['p1', '0']]);
+    const config = makeConfig([{ path: 'part1', partId: 'p1', dirs: ['scripts'] }], undefined);
+    vi.stubEnv('VOCAREUM_ZIP_TIMEOUT_MS', '5000');
+    try {
+      await plan(config, {}, resolver);
+      expect(m.verifyDirectory).not.toHaveBeenCalled();
+      expect(m.readRemoteDirectory).toHaveBeenCalledTimes(1);
+      const args = m.readRemoteDirectory.mock.calls[0][0] as Record<string, unknown>;
+      expect(args).toMatchObject({
+        client, courseId: 'c1', assignmentId: 'a1', partId: 'p1', dir: 'scripts', timeoutMs: 5000,
+        layout: { source: 'part', architecture: 'elite' },
+      });
+      expect(args.events).toBeDefined();
+      expect(args.zipState).toBeDefined();
     } finally {
       vi.unstubAllEnvs();
     }

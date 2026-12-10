@@ -5,6 +5,7 @@
  */
 import { isCyclicPath, MAX_DOWNLOAD_DEPTH } from './content';
 import type { StagingSet } from './zip-reader';
+import { hasDotSegment } from '../utils/dot-paths';
 
 /** The staging set after the dotfile drop, depth cut and ancestor closure. */
 export interface FilteredStaging {
@@ -52,10 +53,6 @@ function splitParent(path: string): { parent: string; name: string } {
   return i < 0 ? { parent: '', name: path } : { parent: path.slice(0, i), name: path.slice(i + 1) };
 }
 
-function hasDotSegment(path: string): boolean {
-  return path.split('/').some(seg => seg.startsWith('.'));
-}
-
 function addTo(map: Map<string, Set<string>>, key: string, value: string): void {
   let set = map.get(key);
   if (set === undefined) {
@@ -80,10 +77,13 @@ function addTo(map: Map<string, Set<string>>, key: string, value: string): void 
  * its parent's listing and records it as cut off).
  *
  * @param s - Staging set from `readZip`; names already normalised.
+ * @param keepDotPaths - Keep dot paths (a `hidden` read, whose listings and zip
+ *        both include them); they then go through the same depth cut,
+ *        cycle test and closure as any other path.
  * @returns Kept files, kept directories, depth-cut directories and whether the
  *          cycle pattern was seen.
  */
-export function filterStaging(s: StagingSet): FilteredStaging {
+export function filterStaging(s: StagingSet, keepDotPaths = false): FilteredStaging {
   const files = new Map<string, Buffer>();
   const explicitDirs = new Set<string>();
   const depthCut = new Set<string>();
@@ -92,7 +92,7 @@ export function filterStaging(s: StagingSet): FilteredStaging {
   const cutPrefix = (path: string): string => path.split('/').slice(0, cutAt).join('/');
 
   for (const [path, buf] of s.files) {
-    if (hasDotSegment(path)) {continue;}
+    if (!keepDotPaths && hasDotSegment(path)) {continue;}
     if (path.split('/').length <= cutAt) {
       files.set(path, buf);
     } else {
@@ -100,7 +100,7 @@ export function filterStaging(s: StagingSet): FilteredStaging {
     }
   }
   for (const dir of s.dirs) {
-    if (hasDotSegment(dir)) {continue;}
+    if (!keepDotPaths && hasDotSegment(dir)) {continue;}
     if (dir.split('/').length < cutAt) {
       explicitDirs.add(dir);
     } else {

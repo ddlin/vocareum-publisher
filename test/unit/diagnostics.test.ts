@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { collectDiagnostics, DIAGNOSTIC_CODES, isDiagnosticCode } from '../../src/core/diagnostics';
+import { collectDiagnostics, DIAGNOSTIC_CODES, DIRECTORY_BLOCKED_REASONS, isDiagnosticCode } from '../../src/core/diagnostics';
 
 describe('collectDiagnostics', () => {
   it('ignores events with no code', () => {
@@ -69,5 +69,10 @@ describe('registry', () => {
   it('recognises exactly its own members', () => {
     expect(DIAGNOSTIC_CODES.every((c) => isDiagnosticCode(c))).toBe(true);
     expect(isDiagnosticCode('not_a_real_code')).toBe(false);
+  });
+
+  it('diagnostics: DIRECTORY_BLOCKED_REASONS includes hidden-files and hidden-check-incomplete', () => {
+    expect(DIRECTORY_BLOCKED_REASONS).toContain('hidden-files');
+    expect(DIRECTORY_BLOCKED_REASONS).toContain('hidden-check-incomplete');
   });
 });

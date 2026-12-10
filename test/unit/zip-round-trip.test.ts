@@ -239,6 +239,10 @@ class World {
   async push(req: PushRequest = {}): Promise<PushRun> {
     const ctx = await this.ctx();
     const full: PushRequest = { nonInteractive: true, ...req };
+    // Push's zip reads (verification and the hidden-files guard) inject no S3
+    // transport: downloadContent creates a bare axios instance, which here
+    // must be the fake tree's S3.
+    vi.spyOn(axios, 'create').mockReturnValue(this.inst.http);
     const run = (async () => {
       const plan = await planPush(ctx, full);
       const result = await withSession(this.configPath, (session) => executePush(session, ctx, full, plan));
@@ -912,6 +916,36 @@ describe('S30 round-trip matrix: push round trip', () => {
     }]);
     expect(run.result.success).toBe(true);
     expect(state(run.config)[KEY('startercode')]).toBe(await w.hash('startercode'));
+  });
+});
+
+describe('hidden-files guard: push round trip through the real zip read', () => {
+  it('H1/H2 (end to end): a remote .jupyter/ the import never wrote refuses the push; no PUT; startercode keeps its value', async () => {
+    const w = await imported();
+    const before = state(await loadConfig(w.configPath))[KEY('startercode')];
+    // Vocareum gains a dot directory the listing hides unless includeHidden is sent.
+    w.tree.file('/voc/startercode/.jupyter/config.json', '{}\n');
+    await w.write('startercode/main.py', 'print("edited")\n');
+    const run = await w.push();
+    expect(w.puts).toEqual([]);
+    expect(blocked(run.events)).toEqual([
+      { part_id: PART, directory: 'startercode', reason: 'hidden-files', paths: ['.jupyter/'], count: 1 },
+    ]);
+    expect(run.result.success).toBe(false);
+    expect(state(run.config)[KEY('startercode')]).toBe(before);
+    // The guard's read asked for hidden names on its listing and its zip start.
+    expect(w.tree.startParams.filter((p) => p.dir === '/voc/startercode').at(-1)).toMatchObject({ includeHidden: true });
+  });
+
+  it('H3 (end to end): the same dot file also in the repository → uploaded with it', async () => {
+    const w = await imported();
+    w.tree.file('/voc/startercode/.env', 'OLD=1\n');
+    await w.write('startercode/.env', 'NEW=1\n');
+    const run = await w.push();
+    expect(blocked(run.events)).toEqual([]);
+    expect(w.puts).toHaveLength(1);
+    expect(w.puts[0].files['.env']).toBe('NEW=1\n');
+    expect(run.result.success).toBe(true);
   });
 });
 

@@ -24,9 +24,15 @@ import type {
 import type { HistorySettingChange, HistoryFileChange, HistoryRubricChange, AssignmentSettings } from '../../types/config';
 import type { PublishResult, ReconciliationPlan, PartAction, BlockedDirectory } from '../../types/state';
 import { screenExcludedDeletes } from '../excluded-deletes';
-import { reconcile, displayPlan, type LayoutVerifyArgs } from '../reconciler';
-import { createPartLayoutResolver, emitLayoutUnproven } from '../part-layout';
-import { verifyDirectory, type VerifyOutcome } from '../layout-verification';
+import {
+  reconcile, displayPlan, type HiddenReplaceTarget, type LayoutReadArgs, type LayoutVerifyArgs,
+} from '../reconciler';
+import {
+  createPartLayoutResolver, emitLayoutUnproven, type PartLayout, type PartLayoutResolver,
+} from '../part-layout';
+import { guardDirectoryForHidden } from '../hidden-guard';
+import { newZipPartState, type ZipPartState } from '../../api/zip-directory';
+import { readRemoteDirectory, verifyDirectory, type RemoteRead, type VerifyOutcome } from '../layout-verification';
 import { resolveZipTimeoutMs } from '../../utils/zip-switches';
 import { warnEvent } from '../diagnostics';
 import { isTrusted, sourceOf } from '../provenance';
@@ -229,14 +235,69 @@ export function blockedDirectoryMessage(
   assignment: { path: string; name: string },
   partAction: Pick<PartAction, 'part' | 'asnlibRefusal'>,
   block: BlockedDirectory,
+  options: {
+    /** The part was created in this run: `--replace-hidden` never applies to it (U7). */
+    createdThisRun?: boolean;
+  } = {},
 ): string {
   const dirKey = path.join(assignment.path, partAction.part.path, block.dir);
+  // A created part is checked again by the next push as an existing part
+  // (U1), where the usual ways out, the replace flag included, apply.
+  const pushAgain = 'This part was created by this push: push again now that the part exists, ' +
+    'and vocgit checks it as an existing part.';
   if (block.reason === 'container-asnlib') {
     // The reconciler names the evidence it saw; this fallback is the alias case.
     return partAction.asnlibRefusal ??
       `Not pushing \`${dirKey}\`: this is a Container course, where \`asnlib\` holds aliases of ` +
       '`docs` and `data`. Uploading it could replace those aliases on Vocareum. ' +
       'vocgit refuses it until this is verified.';
+  }
+  if (block.reason === 'hidden-files') {
+    const paths = block.paths ?? [];
+    const more = (block.count ?? paths.length) - paths.length;
+    const list = paths.map((p) => `  ${p}`).join('\n') + (more > 0 ? `\n  and ${more} more` : '');
+    // A file under .git/ or matching a push exclude is never uploaded, so
+    // copying it into the repository would not make the refusal go away. The
+    // guard decided that on the full remote paths (FW4); the collapsed names
+    // listed here cannot. A block without the decision offers no copy.
+    const ways: string[] = [];
+    if (block.copyable === true) {
+      ways.push(`copy them into ${dirKey} in the repository`);
+    }
+    ways.push("remove them in Vocareum's web interface");
+    if (options.createdThisRun !== true) {
+      ways.push(`push with \`--replace-hidden ${dirKey}\` to delete them on purpose`);
+    }
+    return `Not pushing ${dirKey}: Vocareum holds dot-named files that this push would not re-send, ` +
+      `and uploading replaces the directory, so it would DELETE them:\n${list}\n` +
+      `To proceed: ${ways.join('; or ')}.` + (options.createdThisRun === true ? ` ${pushAgain}` : '');
+  }
+  if (block.reason === 'hidden-check-incomplete') {
+    const detail = block.detail ?? 'unknown';
+    // Only the file-count cap is adjustable; byte and depth limits are not,
+    // so the env var is named for the count causes alone (content.ts says
+    // "more than N files"; the zip listing reports `listing_over_budget`).
+    let advice = ' Retry, or fix the cause named above.';
+    if (/VOCAREUM_MAX_DOWNLOAD_FILES/.test(detail)) {
+      advice = ' Raise the limit and retry.';
+    } else if (/more than \d+ files|listing_over_budget/.test(detail)) {
+      advice = ' Raise `VOCAREUM_MAX_DOWNLOAD_FILES` and retry.';
+    } else if (/^(budget|zip_over_budget)$/.test(detail)) {
+      // Zip budget failures cover the file count and the total bytes alike.
+      advice = ' If there are too many files, raise `VOCAREUM_MAX_DOWNLOAD_FILES`; if they are too large, ' +
+        'reduce or remove files in Vocareum (the byte limit cannot be raised). Then retry.';
+    } else if (/download limit|over_limit|over_budget|budget/i.test(detail)) {
+      advice = ' That limit cannot be raised: reduce or remove files in Vocareum, then retry.';
+    }
+    return `Not pushing ${dirKey}: vocgit could not finish checking Vocareum's copy for dot-named files ` +
+      `(${detail}), so it cannot tell whether uploading would delete any.${advice}` +
+      (options.createdThisRun === true ? ` ${pushAgain}` : '');
+  }
+  if (block.reason === 'changed-since-plan') {
+    // Planned empty, so the guard never read Vocareum's copy (FW5).
+    return `Not pushing ${dirKey}: it had no files to upload when this push was planned, so ` +
+      "Vocareum's copy was not checked for dot-named files; it has files now. The directory changed " +
+      'after the push was planned: push again to plan it with its current files.';
   }
   if (block.reason === 'layout-unverified') {
     // Texts from the spec's "Push → Messages"; `detail` is already sanitized.
@@ -270,6 +331,108 @@ export function blockedDirectoryMessage(
   return `Not pushing ${dirKey}: the last pull could not download every file in it, ` +
     `so uploading it would DELETE those files on Vocareum. Complete it first with ` +
     `\`vocgit pull --batch --content --assignment ${assignment.name}\`.`;
+}
+
+/**
+ * A `--replace-hidden` value or a workspace key in one comparable form:
+ * backslashes become `/`, `.` and `..` segments and repeated slashes are
+ * resolved (`path.posix.normalize`), and a leading `./` and trailing `/` are
+ * dropped. So `lab1\part1\startercode`, `./lab1/part1/startercode/` and the
+ * key a refusal message prints (`path.join`) all compare equal.
+ */
+function normaliseReplaceKey(value: string): string {
+  const normalised = path.posix.normalize(value.trim().replace(/\\/g, '/'));
+  if (normalised === '.') { return ''; }
+  return normalised.replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+/**
+ * The raw shape of a `--replace-hidden` value: trimmed, backslashes as `/`,
+ * leading `./` and trailing `/` dropped, and nothing else resolved. A value
+ * is a bare directory name only if this has exactly one segment, so
+ * `lab1/../startercode` can never widen into every part's `startercode`.
+ */
+function rawReplaceSegments(value: string): string[] {
+  const raw = value.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+  return raw === '' ? [] : raw.split('/');
+}
+
+/**
+ * Rejects `--replace-hidden` values that cannot name one directory safely
+ * (FW2): empty after trimming, absolute (`/x`, `C:\x`), or with a `..`
+ * segment. `..` would normalise a scoped key into a bare name that matches
+ * every part, and in an unattended run the flag is the only consent.
+ *
+ * @param values - The flag's values, already split on commas
+ * @throws UsageError naming each rejected value
+ */
+export function validateReplaceHiddenValues(values: readonly string[]): void {
+  const bad: string[] = [];
+  for (const value of values) {
+    const slashed = value.trim().replace(/\\/g, '/');
+    if (slashed === '') {
+      bad.push(`"${value}" (empty)`);
+    } else if (slashed.startsWith('/') || /^[A-Za-z]:/.test(slashed)) {
+      bad.push(`"${value}" (absolute path)`);
+    } else if (slashed.split('/').includes('..')) {
+      bad.push(`"${value}" (contains a .. segment)`);
+    }
+  }
+  if (bad.length > 0) {
+    throw new UsageError(
+      `--replace-hidden ${bad.join(', ')} is not a directory name. Name the directory as the refusal message does ` +
+      '(<assignment>/<part>/<dir>, relative to the workspace, with no `..`) or by its bare directory name.',
+    );
+  }
+}
+
+/**
+ * True when one of the `--replace-hidden` values names this directory (spec
+ * C1): either the full key `<assignment>/<part>/<dir>`, compared after
+ * {@link normaliseReplaceKey} on both sides, or a bare directory name (one
+ * segment as typed, see {@link rawReplaceSegments}), which names that
+ * directory in every part in scope. A partial key such as `<part>/<dir>`, and
+ * any value with a `..` segment, names nothing.
+ *
+ * @param values - The flag's values, already split on commas
+ * @param assignmentPath - The assignment's `path` in vocareum.yaml
+ * @param partPath - The part's `path` in vocareum.yaml
+ * @param dir - The content directory
+ * @returns whether any value names the directory
+ */
+export function matchesReplaceHidden(
+  values: readonly string[],
+  assignmentPath: string,
+  partPath: string,
+  dir: DirectoryType,
+): boolean {
+  const full = normaliseReplaceKey(`${assignmentPath}/${partPath}/${dir}`);
+  return values.some((value) => {
+    const segments = rawReplaceSegments(value);
+    if (segments.length === 0 || segments.includes('..')) { return false; }
+    if (segments.length === 1) { return segments[0] === dir; }
+    return normaliseReplaceKey(value) === full;
+  });
+}
+
+/** The question an interactive `--replace-hidden` asks before deleting remote dot paths. */
+function replaceHiddenPrompt(target: HiddenReplaceTarget): string {
+  const more = target.count - target.paths.length;
+  const list = target.paths.map((p) => `  ${p}`).join('\n') + (more > 0 ? `\n  and ${more} more` : '');
+  return `${target.dirKey}: Vocareum holds dot-named files that this push would not re-send. ` +
+    `Uploading replaces the directory, so it would DELETE them:\n${list}\n` +
+    'Delete them and upload (--replace-hidden)?';
+}
+
+/**
+ * The `directory_blocked` data for one refused directory: the same shape from
+ * the plan's block pass and from the after-creation guard (spec U6, U7).
+ */
+function directoryBlockedData(partId: string, block: BlockedDirectory): Record<string, unknown> {
+  return {
+    part_id: partId, directory: block.dir, reason: block.reason,
+    ...(block.reason === 'hidden-files' ? { paths: block.paths ?? [], count: block.count ?? 0 } : {}),
+  };
 }
 
 /**
@@ -383,6 +546,24 @@ export async function planPush(
     ...args, client: ctx.client, courseId, events, timeoutMs: zipTimeoutMs, pushExcludePatterns,
   });
 
+  // The hidden-files guard reads exactly as verification does (spec U3).
+  const readRemote = (args: LayoutReadArgs): Promise<RemoteRead> => readRemoteDirectory({
+    ...args, client: ctx.client, courseId, events, timeoutMs: zipTimeoutMs,
+  });
+
+  // --replace-hidden (C1): only a value naming the directory allows it. An
+  // unattended run (--non-interactive, --json, CI: req.nonInteractive) and a
+  // dry run take the flag as the answer; an interactive run asks, default no.
+  const replaceValues = req.replaceHidden ?? [];
+  validateReplaceHiddenValues(replaceValues);
+  const allowHiddenReplace = replaceValues.length > 0
+    ? async (target: HiddenReplaceTarget): Promise<boolean> => {
+      if (!matchesReplaceHidden(replaceValues, target.assignmentPath, target.partPath, target.dir)) { return false; }
+      if (req.nonInteractive === true || req.dryRun === true) { return true; }
+      return ctx.prompter.confirm(replaceHiddenPrompt(target), false);
+    }
+    : undefined;
+
   const reconPlan = await reconcile(workingConfig, ctx.client, lastHistory, {
     forceAll: req.forceAll,
     onMissingId: req.onMissingId,
@@ -392,9 +573,42 @@ export async function planPush(
     // Unfiltered: a created assignment's evidence is the first configured part
     // of the whole course, even when --assignment selects only the new one.
     asnlibGuard: { courseAssignments: effectiveConfig.assignments },
-    layoutCheck: { resolver, verify },
+    layoutCheck: { resolver, verify, readRemote, pushExcludePatterns },
+    ...(allowHiddenReplace !== undefined ? { allowHiddenReplace } : {}),
   });
   emitLayoutUnproven(events, resolver);
+
+  // A value that names nothing push planned to upload on an existing part is
+  // a typo or a created part (never replaced, U7): say so rather than ignore it.
+  // A planned directory refused for another reason still counts as named, so
+  // its own refusal is what the user sees.
+  if (replaceValues.length > 0) {
+    const planned: Array<{ assignmentPath: string; partPath: string; dir: DirectoryType }> = [];
+    for (const action of reconPlan.assignments) {
+      if (action.type !== 'update') { continue; }
+      for (const partAction of action.parts) {
+        if (partAction.type !== 'update') { continue; }
+        const dirs = [
+          ...(partAction.changedDirectories ?? []),
+          ...(partAction.blockedDirectories ?? []).map((block) => block.dir),
+        ];
+        for (const dir of dirs) {
+          planned.push({ assignmentPath: action.assignment.path, partPath: partAction.part.path, dir });
+        }
+      }
+    }
+    const unmatched = replaceValues.filter((value) => !planned.some(
+      (t) => matchesReplaceHidden([value], t.assignmentPath, t.partPath, t.dir),
+    ));
+    if (unmatched.length > 0) {
+      throw new UsageError(
+        `--replace-hidden ${unmatched.map((v) => `"${v}"`).join(', ')} matched no directory this push plans ` +
+        'to upload on an existing part. Name it as the refusal message does (<assignment>/<part>/<dir>) or by ' +
+        'its bare directory name, for a directory with local changes. A part created by this push is never ' +
+        'replaced: push again once it exists.',
+      );
+    }
+  }
 
   if (assignmentFilters.length > 0 || partFilters.length > 0) {
     reconPlan.orphanedInVocareum = [];
@@ -442,6 +656,16 @@ export async function planPush(
         events.emit({
           level: 'warn',
           message: `Blocked (${block.reason}): ${blockedDirectoryMessage(action.assignment, partAction, block)}`,
+        });
+      }
+      // An allowed replacement is shown the same way, before "Proceed with push?".
+      for (const replaced of partAction.hiddenReplaced ?? []) {
+        const dirKey = path.join(action.assignment.path, partAction.part.path, replaced.dir);
+        const more = replaced.count - replaced.paths.length;
+        events.emit({
+          level: 'warn',
+          message: `Replacing dot-named files in ${dirKey} (--replace-hidden): uploading deletes them on Vocareum:\n` +
+            replaced.paths.map((p) => `  ${p}`).join('\n') + (more > 0 ? `\n  and ${more} more` : ''),
         });
       }
     }
@@ -669,6 +893,19 @@ export async function planPush(
         ...(partAction.blockedDirectories !== undefined
           ? { blockedDirectories: partAction.blockedDirectories.map((block) => ({ ...block })) }
           : {}),
+        ...(partAction.guardAfterCreate !== undefined
+          ? { guardAfterCreate: [...partAction.guardAfterCreate].sort() }
+          : {}),
+        ...(partAction.hiddenReplaced !== undefined
+          ? {
+            hiddenReplaced: [...partAction.hiddenReplaced]
+              .sort((a, b) => a.dir.localeCompare(b.dir))
+              .map((r) => ({ dir: r.dir, paths: [...r.paths], count: r.count })),
+          }
+          : {}),
+        ...(partAction.emptyAtPlan !== undefined
+          ? { emptyAtPlan: [...partAction.emptyAtPlan].sort() }
+          : {}),
         apiArchitecture: layout.apiArchitecture,
         layoutSource: layout.layoutSource,
       });
@@ -782,6 +1019,15 @@ export async function executePush(
   const lastHistory = plan.execution.lastHistory;
   const { workspaceRoot, configPath, events } = ctx;
   const abortOnError = req.abortOnError ?? false;
+  // The resolver planning used (it memoizes root listings), else a run-local
+  // one; only the after-creation guard lists, and only parts created here.
+  let runLayouts: PartLayoutResolver | undefined = ctx.partLayouts;
+  const executionLayouts = (): PartLayoutResolver => {
+    runLayouts ??= createPartLayoutResolver(
+      (a, p) => listDirectoryBounded(ctx.client, workingConfig.vocareum.course_id, a, p, '/', { remaining: 1000 }),
+    );
+    return runLayouts;
+  };
 
   // Dry run
   if (req.dryRun === true) {
@@ -1324,7 +1570,7 @@ export async function executePush(
           level: 'error',
           code: 'directory_blocked',
           message,
-          data: { part_id: partId, directory: block.dir, reason: block.reason },
+          data: directoryBlockedData(partId, block),
         });
         result.failed.push({ type: 'file', id: dirKey, error: message });
         result.success = false;
@@ -1532,6 +1778,15 @@ export async function executePush(
           if (abortOnError) { shouldAbort = true; break assignmentLoop; }
           continue;
         }
+        // One zip state per part for the after-creation guard's reads, which
+        // run one at a time (as planning shares one per existing part).
+        let createdZipState: ZipPartState | undefined;
+        // The layout the after-creation guard reads with, resolved once per
+        // created part from the new part's own root, whatever
+        // vocareum.architecture says: only a proven layout lets a directory
+        // the template lacks count as empty, and the labtype guess is never
+        // a read path. Uploads keep the planned layout.
+        let createdReadLayout: Promise<PartLayout> | undefined;
         for (const dir of contentDirectories) {
           // Defence in depth: the planner never plans a directory it blocked,
           // whatever the reason. The block pass above already reported it with
@@ -1559,6 +1814,64 @@ export async function executePush(
             if (abortOnError) { shouldAbort = true; break assignmentLoop; }
             continue;
           }
+          if (partIntent.guardAfterCreate?.includes(dir) === true) {
+            // A part created in this run: the template copy may have brought
+            // dot paths (`.jupyter/`) that this upload's reset:1 would delete.
+            // Checked now, after the copy, exactly as planning checks an
+            // existing part (spec U7), with the intent's layout.
+            const outcome = await guardDirectoryForHidden({
+              baseDir: workspaceRoot,
+              key: markedKey,
+              pushExcludePatterns: publishExcludePatterns(workingConfig),
+              read: async (): Promise<RemoteRead | 'unproven'> => {
+                createdReadLayout ??= executionLayouts().resolve({
+                  labtype: partAction.part.settings?.labtype,
+                  assignmentId: uploadAssignmentId,
+                  partId,
+                  label: path.join(action.assignment.path, partAction.part.path),
+                });
+                const layout = await createdReadLayout;
+                if (layout.source !== 'part') { return 'unproven'; }
+                createdZipState ??= newZipPartState();
+                return readRemoteDirectory({
+                  client: ctx.client,
+                  courseId: workingConfig.vocareum.course_id,
+                  assignmentId: uploadAssignmentId,
+                  partId,
+                  dir,
+                  layout,
+                  zipState: createdZipState,
+                  timeoutMs: resolveZipTimeoutMs(),
+                  events,
+                });
+              },
+            });
+            if (!outcome.ok) {
+              const block: BlockedDirectory = outcome.reason === 'hidden-files'
+                ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count, copyable: outcome.copyable }
+                : { dir, reason: 'hidden-check-incomplete', detail: outcome.detail };
+              const message = blockedDirectoryMessage(
+                action.assignment, partAction, block, { createdThisRun: true },
+              );
+              events.emit({
+                level: 'error',
+                code: 'directory_blocked',
+                message,
+                data: directoryBlockedData(partId, block),
+              });
+              result.failed.push({ type: 'file', id: markedKey, error: message });
+              result.success = false;
+              // Spec U7 "no stored value": deleted, not marked push-incomplete
+              // as a refused asnlib is, since no value describes the new part's
+              // copy. Nothing was uploaded, and a value retained from an older
+              // history must not stop the next push from planning (and
+              // guarding) it again.
+              delete result.contentState[markedKey];
+              delete result.contentSource[markedKey];
+              if (abortOnError) { shouldAbort = true; break assignmentLoop; }
+              continue;
+            }
+          }
           try {
             const dirKey = path.join(action.assignment.path, partAction.part.path, dir);
             const localDirPath = path.resolve(workspaceRoot, dirKey);
@@ -1570,6 +1883,23 @@ export async function executePush(
               localDirPath,
               effectiveExcludePatterns,
             );
+            // Planned empty, the guard never read Vocareum's copy. A file
+            // added since (while "Proceed with push?" waited) would make this
+            // a reset:1 upload nobody checked for remote dot paths (FW5).
+            if (partIntent.emptyAtPlan?.includes(dir) === true && Object.keys(localFiles).length > 0) {
+              const block: BlockedDirectory = { dir, reason: 'changed-since-plan' };
+              const message = blockedDirectoryMessage(action.assignment, partAction, block);
+              events.emit({
+                level: 'error',
+                code: 'directory_blocked',
+                message,
+                data: directoryBlockedData(partId, block),
+              });
+              result.failed.push({ type: 'file', id: dirKey, error: message });
+              result.success = false;
+              if (abortOnError) { shouldAbort = true; break assignmentLoop; }
+              continue;
+            }
             const deletePrefix = `${dir}/`;
             const plannedDeletePaths = partIntent.deletePaths?.filter(
               (deletePath) => deletePath.startsWith(deletePrefix),

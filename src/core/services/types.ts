@@ -1,4 +1,4 @@
-import type { Config, PublishHistory } from '../../types/config';
+import type { Config, DirectoryType, PublishHistory } from '../../types/config';
 import type { ReconciliationPlan, BlockedDirectory } from '../../types/state';
 import type { RubricSyncPlan } from '../../types/api';
 import type { PullZipSettings } from '../../utils/zip-switches';
@@ -16,6 +16,13 @@ export interface PushRequest {
    * omit this so exact delete paths are captured before confirmation.
    */
   deferDeleteResolution?: boolean;
+  /**
+   * `--replace-hidden` values (spec C1): `<assignment>/<part>/<dir>` keys or
+   * bare directory names whose `hidden-files` refusal on an existing part may
+   * proceed. A value that names no directory planned for upload on an
+   * existing part is a usage error.
+   */
+  replaceHidden?: string[];
 }
 export interface PullRequest {
   batch?: boolean; nonInteractive?: boolean; skipContent?: boolean;
@@ -51,6 +58,18 @@ export interface PartIntent {
    *  executePush reports and refuses each; included in the fingerprint
    *  (AGENTS.md #15), reason and all. */
   blockedDirectories?: BlockedDirectory[];
+  /** Directories of a part created in this push that executePush checks for
+   *  remote dot paths after the template copy, before uploading (spec U7).
+   *  Sorted; in the fingerprint (AGENTS.md #15): the marker, not a result. */
+  guardAfterCreate?: DirectoryType[];
+  /** Directories whose `hidden-files` refusal `--replace-hidden` allowed, with
+   *  the dot paths the upload deletes (spec C1) and their total `count`.
+   *  Sorted by dir; in the fingerprint (AGENTS.md #15). */
+  hiddenReplaced?: { dir: DirectoryType; paths: string[]; count: number }[];
+  /** Directories planned with an empty upload map, so the hidden-files guard
+   *  did not read Vocareum's copy. executePush refuses any that has files to
+   *  upload by then. Sorted; in the fingerprint (AGENTS.md #15). */
+  emptyAtPlan?: DirectoryType[];
   /** The API path family every read and upload of this part uses. Execution
    *  never resolves it again (spec "Push"). */
   apiArchitecture: 'elite' | 'container';

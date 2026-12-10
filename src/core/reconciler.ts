@@ -25,8 +25,9 @@ import { listDirectoryBounded } from '../api/content';
 import { ROOT_LISTING_FAILED } from './course-architecture';
 import { createPartLayoutResolver, type PartLayout, type PartLayoutResolver } from './part-layout';
 import { isContentHash, isTrusted, sourceOf } from './provenance';
-import type { VerifyDirectoryArgs, VerifyOutcome } from './layout-verification';
-import { newZipPartState } from '../api/zip-directory';
+import type { RemoteRead, RemoteReadArgs, VerifyDirectoryArgs, VerifyOutcome } from './layout-verification';
+import { guardDirectoryForHidden } from './hidden-guard';
+import { newZipPartState, type ZipPartState } from '../api/zip-directory';
 import { calculateDirectoryHash } from '../utils/files';
 import { getCourse } from '../api/courses';
 import { listAssignments, getAssignment } from '../api/assignments';
@@ -163,11 +164,31 @@ export type LayoutVerifyArgs = Omit<
   VerifyDirectoryArgs, 'client' | 'courseId' | 'events' | 'timeoutMs' | 'pushExcludePatterns'
 >;
 
-/** Push planning's per-part layout resolution and verification of untrusted directories. */
+/** What push planning's hidden-files guard passes to `readRemote`; the caller binds the rest. */
+export type LayoutReadArgs = Omit<RemoteReadArgs, 'client' | 'courseId' | 'events' | 'timeoutMs'>;
+
+/** Push planning's per-part layout resolution, verification of untrusted directories and hidden-files guard. */
 export interface LayoutCheck {
   resolver: PartLayoutResolver;
   /** `verifyDirectory` bound to the client, course, events, zip timeout and push exclude patterns. */
   verify: (args: LayoutVerifyArgs) => Promise<VerifyOutcome>;
+  /** `readRemoteDirectory` bound to the client, course, events and zip timeout (spec U3). */
+  readRemote: (args: LayoutReadArgs) => Promise<RemoteRead>;
+  /** `publishExcludePatterns(config)`: what the upload map leaves out (spec U2). */
+  pushExcludePatterns: string[];
+}
+
+/** A `hidden-files` refusal on an existing part that `--replace-hidden` may allow (spec C1). */
+export interface HiddenReplaceTarget {
+  /** Workspace key, `path.join(assignmentPath, partPath, dir)`: the key the refusal message prints. */
+  dirKey: string;
+  assignmentPath: string;
+  partPath: string;
+  dir: DirectoryType;
+  /** The first 20 offending dot paths, collapsed (as in the refusal). */
+  paths: string[];
+  /** How many offending dot paths there are in all. */
+  count: number;
 }
 
 /** A part of the destination course whose root can be listed. */
@@ -285,6 +306,10 @@ async function gateUntrustedDirectories(args: {
   asnlibRefused: () => Promise<boolean>;
   /** Filled with every local hash the gate takes, for change detection to reuse. */
   localHashes: Map<DirectoryType, string>;
+  /** The part's one zip state, shared with the hidden-files guard's reads. */
+  zipState: ZipPartState;
+  /** Filled with the remote paths of each directory that verified, so the guard does not read it again (H8). */
+  remoteReads: Map<DirectoryType, string[]>;
 }): Promise<Map<DirectoryType, BlockedDirectory>> {
   const refused = new Map<DirectoryType, BlockedDirectory>();
   const refuse = (dir: DirectoryType, check: NonNullable<BlockedDirectory['check']>, detail: string): void => {
@@ -292,7 +317,7 @@ async function gateUntrustedDirectories(args: {
   };
   const state = args.history?.content_state;
   if (state === undefined) { return refused; }
-  const zipState = newZipPartState();
+  const zipState = args.zipState;
   for (const dir of args.dirs) {
     const key = path.join(args.assignmentPath, args.partPath, dir);
     // Own keys only: a hand-edited `__proto__` must not read as a stored value.
@@ -322,10 +347,102 @@ async function gateUntrustedDirectories(args: {
           reason: sanitizeLogString(error instanceof Error ? error.message : String(error)),
         };
       }
-      if (!outcome.verified) { refuse(dir, outcome.check, outcome.reason); }
+      if (outcome.verified) {
+        args.remoteReads.set(dir, outcome.remotePaths);
+      } else {
+        refuse(dir, outcome.check, outcome.reason);
+      }
     }
   }
   return refused;
+}
+
+/**
+ * The hidden-files guard for an existing part (spec U1, U3, U4): every
+ * directory planned for upload is checked against Vocareum's dot paths, since
+ * the upload's `reset: 1` deletes any the upload does not re-send. A refused
+ * directory leaves `changedDirs` and `dirHashes` (nothing may read it as
+ * uploadable) and becomes a `hidden-files` or `hidden-check-incomplete` block.
+ *
+ * Reads run one at a time over the part's zip state; a directory the gate
+ * already verified reuses that read. Never throws: any failure refuses only
+ * its own directory, and planning goes on.
+ *
+ * @returns the directories still planned for upload
+ */
+async function guardHiddenFiles(args: {
+  check: LayoutCheck;
+  layout: PartLayout;
+  changedDirs: DirectoryType[];
+  dirHashes: Record<string, string>;
+  blocked: BlockedDirectory[];
+  remoteReads: Map<DirectoryType, string[]>;
+  zipState: ZipPartState;
+  assignmentId: string;
+  partId: string;
+  baseDir: string;
+  assignmentPath: string;
+  partPath: string;
+  allowHiddenReplace?: (target: HiddenReplaceTarget) => Promise<boolean>;
+  /** Filled with each `hidden-files` refusal the callback allowed. */
+  replaced: { dir: DirectoryType; paths: string[]; count: number }[];
+  /** Filled with each kept directory the guard passed unread because its
+   *  upload map was empty. */
+  emptyAtPlan: DirectoryType[];
+}): Promise<DirectoryType[]> {
+  const kept: DirectoryType[] = [];
+  for (const dir of args.changedDirs) {
+    const reused = args.remoteReads.get(dir);
+    const outcome = await guardDirectoryForHidden({
+      baseDir: args.baseDir,
+      key: path.join(args.assignmentPath, args.partPath, dir),
+      pushExcludePatterns: args.check.pushExcludePatterns,
+      read: async (): Promise<RemoteRead | 'unproven'> => {
+        if (args.layout.source === 'unproven') { return 'unproven'; }
+        if (reused !== undefined) {
+          // The guard reads only the keys; the bytes were already checked.
+          return { ok: true, files: Object.fromEntries(reused.map((p) => [p, Buffer.alloc(0)])) };
+        }
+        return args.check.readRemote({
+          assignmentId: args.assignmentId, partId: args.partId, dir, layout: args.layout, zipState: args.zipState,
+        });
+      },
+    });
+    if (outcome.ok) {
+      kept.push(dir);
+      if (outcome.emptyUpload === true) { args.emptyAtPlan.push(dir); }
+      continue;
+    }
+    // Only a finished check that listed every offending path can be
+    // overridden (C1): an incomplete one does not know what it would delete.
+    if (outcome.reason === 'hidden-files' && args.allowHiddenReplace !== undefined) {
+      let allowed = false;
+      try {
+        allowed = await args.allowHiddenReplace({
+          dirKey: path.join(args.assignmentPath, args.partPath, dir),
+          assignmentPath: args.assignmentPath,
+          partPath: args.partPath,
+          dir,
+          paths: [...outcome.paths],
+          count: outcome.count,
+        });
+      } catch {
+        // A prompt that fails is not consent: the directory stays refused.
+        allowed = false;
+      }
+      if (allowed) {
+        // Its real hash stays in dirHashes: the plan reflects the upload (#15).
+        kept.push(dir);
+        args.replaced.push({ dir, paths: [...outcome.paths], count: outcome.count });
+        continue;
+      }
+    }
+    delete args.dirHashes[dir];
+    args.blocked.push(outcome.reason === 'hidden-files'
+      ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count, copyable: outcome.copyable }
+      : { dir, reason: 'hidden-check-incomplete', detail: outcome.detail });
+  }
+  return kept;
 }
 
 /**
@@ -369,6 +486,13 @@ export async function reconcile(
      * The asnlib guard reads its root evidence from the same resolver.
      */
     layoutCheck?: LayoutCheck;
+    /**
+     * Consulted for each `hidden-files` refusal on an existing part, and for
+     * nothing else (spec C1, H11b): true lets the directory upload and records
+     * it in `PartAction.hiddenReplaced`. Only push sets this, for
+     * `--replace-hidden`. Never called for a part created in this run.
+     */
+    allowHiddenReplace?: (target: HiddenReplaceTarget) => Promise<boolean>;
   } = {}
 ): Promise<ReconciliationPlan> {
   const events: EventSink = options.events ?? new LoggerEventSink();
@@ -611,6 +735,10 @@ export async function reconcile(
           let layout: PartLayout | undefined;
           let refused = new Map<DirectoryType, BlockedDirectory>();
           const gateHashes = new Map<DirectoryType, string>();
+          // One zip state per part, shared by the gate and the guard (their
+          // reads run one at a time, so a quarantine governs the rest).
+          const zipState = newZipPartState();
+          const remoteReads = new Map<DirectoryType, string[]>();
           if (layoutCheck !== undefined) {
             layout = await layoutCheck.resolver.resolve({
               configArchitecture: config.vocareum.architecture,
@@ -634,6 +762,8 @@ export async function reconcile(
               asnlibRefused: async () => guard !== undefined &&
                 (await asnlibRefusal(guard, guardEvidence(), asnlibKey)) !== undefined,
               localHashes: gateHashes,
+              zipState,
+              remoteReads,
             });
           }
 
@@ -652,13 +782,35 @@ export async function reconcile(
           const dirHashes = detected.hashes;
           // Each block keeps its own reason.
           const blockedDirs: BlockedDirectory[] = [...detected.blockedDirs];
-          const { changedDirs, refusal: asnlibRefusalMessage } = await guardAsnlib(
+          const { changedDirs: guardedDirs, refusal: asnlibRefusalMessage } = await guardAsnlib(
             guard,
             detected.changedDirs,
             blockedDirs,
             guardEvidence,
             asnlibKey,
           );
+          // Last, on what would really upload: a directory refused above is never read.
+          const hiddenReplaced: { dir: DirectoryType; paths: string[]; count: number }[] = [];
+          const emptyAtPlan: DirectoryType[] = [];
+          const changedDirs = layoutCheck !== undefined && layout !== undefined
+            ? await guardHiddenFiles({
+              check: layoutCheck,
+              layout,
+              changedDirs: guardedDirs,
+              dirHashes,
+              blocked: blockedDirs,
+              remoteReads,
+              zipState,
+              assignmentId: remoteAssignmentId,
+              partId: uploadPartId,
+              baseDir,
+              assignmentPath: configAssignment.path,
+              partPath: configPart.path,
+              allowHiddenReplace: options.allowHiddenReplace,
+              replaced: hiddenReplaced,
+              emptyAtPlan,
+            })
+            : guardedDirs;
           const layoutFields = layout !== undefined
             ? { apiArchitecture: layout.architecture, layoutSource: layout.source }
             : {};
@@ -720,6 +872,8 @@ export async function reconcile(
               rubricReadFailed,
               blockedDirectories: blockedDirs.length > 0 ? blockedDirs : undefined,
               ...(asnlibRefusalMessage !== undefined ? { asnlibRefusal: asnlibRefusalMessage } : {}),
+              ...(hiddenReplaced.length > 0 ? { hiddenReplaced } : {}),
+              ...(emptyAtPlan.length > 0 ? { emptyAtPlan: [...emptyAtPlan].sort() } : {}),
               ...layoutFields,
               reason: reasons.join('; ')
             });
@@ -782,6 +936,11 @@ export async function reconcile(
           ...(refusal !== undefined ? { asnlibRefusal: refusal } : {}),
           ...(createLayout !== undefined
             ? { apiArchitecture: createLayout.architecture, layoutSource: createLayout.source }
+            : {}),
+          // The part does not exist yet, so the hidden-files guard cannot read
+          // it now: execution runs it after the copy, before each upload (U7).
+          ...(layoutCheck !== undefined && createDirs.length > 0
+            ? { guardAfterCreate: [...createDirs].sort() }
             : {}),
         });
       }
@@ -1076,6 +1235,14 @@ export function displayPlan(plan: ReconciliationPlan, events: EventSink = new Lo
     events.emit({ level: 'info', message: 'Assignments to Create:' });
     plan.assignments.filter(a => a.type === 'create').forEach(a => {
       events.emit({ level: 'plain', message: `  + ${a.assignment.name} (from template)` });
+      a.parts.forEach(p => {
+        if ((p.guardAfterCreate?.length ?? 0) > 0) {
+          events.emit({
+            level: 'plain',
+            message: `    - Part ${p.part.name ?? p.part.path}: guard after creation: ${(p.guardAfterCreate ?? []).join(', ')}`,
+          });
+        }
+      });
     });
   }
 

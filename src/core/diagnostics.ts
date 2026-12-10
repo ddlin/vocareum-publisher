@@ -121,7 +121,7 @@ export const ZIP_NOT_USED_REASONS = [
 export type ZipNotUsedReason = typeof ZIP_NOT_USED_REASONS[number];
 
 /** Why push refused a directory. */
-export const DIRECTORY_BLOCKED_REASONS = ['incomplete-pull', 'container-asnlib', 'layout-unverified'] as const;
+export const DIRECTORY_BLOCKED_REASONS = ['incomplete-pull', 'container-asnlib', 'layout-unverified', 'hidden-files', 'hidden-check-incomplete', 'changed-since-plan'] as const;
 
 export type DirectoryBlockedReason = typeof DIRECTORY_BLOCKED_REASONS[number];
 

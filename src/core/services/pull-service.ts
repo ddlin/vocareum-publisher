@@ -32,7 +32,8 @@ import {
   readDirectory,
   compileExcludedPathMatcher,
 } from '../../utils/files';
-import { isPathConfinedToBase } from '../../utils/path-security';
+import { hasDotSegment } from '../../utils/dot-paths';
+import { isPathConfinedToBase, resolvesToHiddenTarget } from '../../utils/path-security';
 import { getCommitSha, getGitUserName } from '../../utils/git';
 import type { PublishHistory, HistoryFailedEntity } from '../../types/config';
 import { mapAssignmentSettings, mapPartSettings } from '../../utils/settings';
@@ -136,6 +137,10 @@ export function unreadDirectories(layout: PartLayout, absent: readonly Directory
 
 /** The one import failure recorded for an unread directory. */
 const UNREAD_IMPORT_REASON = 'Vocareum reports this directory absent; it was not read';
+
+/** The import miss recorded for a file skipped at write time because a
+ *  symlink makes it resolve into a dot-named path (P2). */
+const HIDDEN_TARGET_IMPORT_REASON = 'a symlink makes it resolve into a dot-named path; it was not written';
 
 /** The drift check's skip reason for an unread directory. */
 function unreadDriftReason(dir: DirectoryType): string {
@@ -434,6 +439,11 @@ export interface PartContentDrift {
   /** Marked directories this check could NOT complete (a remote file could not
    *  be written locally). Their marker is kept: never hashed on apply. */
   stillIncompleteDirectories?: DirectoryType[];
+  /** Paths this check could not compare or write because a symlink resolves
+   *  them into a dot path (P2). Their directories stay unsynced: apply counts
+   *  them as not written, keeps the stored hash and records a failure, the
+   *  same as a write-time skip. */
+  hiddenTargetSkipped?: string[];
   /** What the check's read of each directory proves, for the `content_source`
    *  apply writes beside a hash. Never serialized. */
   directoryReads?: Partial<Record<DirectoryType, DirectoryRead>>;
@@ -526,6 +536,10 @@ export interface PullResult {
   importsFailed: number;
   /** Directories whose stored hash was refreshed (no files written). */
   hashesRefreshed: number;
+  /** Files (import) and paths (content-drift apply) skipped at write time
+   *  because a symlink made them resolve into a dot-named path (P2). Their
+   *  directories are not recorded as complete, and the run is partial. */
+  filesNotWritten: number;
 }
 
 // ── Private helpers ──────────────────────────────────────────────────────────
@@ -537,7 +551,11 @@ const MAX_HISTORY_MISSES = 50;
 function historyFailuresFor(misses: DownloadFailure[]): HistoryFailedEntity[] {
   const listed: HistoryFailedEntity[] = misses
     .slice(0, MAX_HISTORY_MISSES)
-    .map(m => ({ type: 'file', id: m.path, error: `not downloaded: ${m.reason}` }));
+    .map(m => ({
+      type: 'file',
+      id: m.path,
+      error: m.reason === HIDDEN_TARGET_IMPORT_REASON ? `not written: ${m.reason}` : `not downloaded: ${m.reason}`,
+    }));
   if (misses.length > MAX_HISTORY_MISSES) {
     listed.push({
       type: 'file',
@@ -736,7 +754,17 @@ async function ensurePartDirectories(
       isEmpty = true;
     }
 
-    if (isEmpty) {
+    // Create .gitkeep only when no entry of that name exists. lstat counts a
+    // symlink as existing, so an existing file is never truncated and a link is
+    // never written through (P3).
+    let gitkeepExists = true;
+    try {
+      await fs.lstat(path.join(dirPath, '.gitkeep'));
+    } catch (error) {
+      gitkeepExists = (error as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+
+    if (isEmpty && !gitkeepExists) {
       await writeFile(path.join(dirPath, '.gitkeep'), '');
       if (verbose) {
         events.emit({ level: 'debug', message: `Created ${dirPath}/.gitkeep` });
@@ -773,47 +801,93 @@ export function splitWritesByDeletion(
 }
 
 /**
+ * The write-time half of P2: emits `symlink_skipped` (`hidden_target`) for a
+ * destination that resolves into a dot path and returns true so the caller
+ * skips it. Checked immediately before each write or unlink, because the tree
+ * can change between planning and apply (the confirmation prompt), and import
+ * plans nothing at all.
+ */
+async function skipHiddenTarget(
+  partBaseAbs: string,
+  relativePath: string,
+  assignmentName: string,
+  verb: 'write' | 'delete',
+  events: EventSink
+): Promise<boolean> {
+  if (!await resolvesToHiddenTarget(partBaseAbs, relativePath)) { return false; }
+  events.emit({
+    level: 'warn',
+    code: 'symlink_skipped',
+    message: `Not ${verb === 'write' ? 'writing' : 'deleting'} "${relativePath}" for "${assignmentName}": ` +
+      `a symlink makes it resolve into a dot-named path, which pull never changes`,
+    data: { assignment: assignmentName, path: relativePath, reason: 'hidden_target' },
+  });
+  return true;
+}
+
+/**
  * Unlinks one file the remote deleted. The path is re-checked against the part
  * base first: a symlink swapped in since drift detection must not be followed
- * out of the workspace. A missing file is the end state the delete wants; any
- * other failure is reported, not swallowed, and the apply continues.
+ * out of the workspace, nor into a dot path (P2). A missing file is the end
+ * state the delete wants; any other failure is reported, not swallowed, and
+ * the apply continues.
  */
 async function unlinkDeletedFile(
   localBaseAbs: string,
   filePath: string,
+  assignmentName: string,
   verbose: boolean,
   events: EventSink
-): Promise<void> {
+): Promise<{ hiddenTarget: boolean }> {
+  // A dot path is never deleted (P1); drift never plans one, this is the
+  // backstop.
+  if (hasDotSegment(filePath)) { return { hiddenTarget: false }; }
   const localFilePath = path.join(localBaseAbs, filePath);
   try {
     if (!await isPathConfinedToBase(localBaseAbs, localFilePath)) {
       events.emit({ level: 'warn', message: `Not deleting ${filePath} (deleted on remote): it resolves outside ${localBaseAbs}` });
-      return;
+      return { hiddenTarget: false };
     }
+    if (await skipHiddenTarget(localBaseAbs, filePath, assignmentName, 'delete', events)) { return { hiddenTarget: true }; }
     const fs = await import('fs/promises');
     await fs.unlink(localFilePath);
     if (verbose) {
       events.emit({ level: 'debug', message: `Deleted ${localFilePath}` });
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return; }
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return { hiddenTarget: false }; }
     const message = error instanceof Error ? error.message : String(error);
     events.emit({ level: 'warn', message: `Could not delete ${filePath} (deleted on remote): ${message}` });
   }
+  return { hiddenTarget: false };
 }
 
+/**
+ * Writes a remote file map under the part directory. Returns the part-relative
+ * paths skipped because a symlink made them resolve into a dot path (P2): the
+ * caller must not record their directories as complete.
+ */
 async function writeFilesToDirectory(
   assignmentPath: string,
   partPath: string,
   files: FileMap,
+  assignmentName: string,
   verbose: boolean,
   events: EventSink
-): Promise<void> {
+): Promise<string[]> {
   const createdDirs = new Set<string>();
+  const hiddenSkipped: string[] = [];
   const basePath = partPath === '.' ? assignmentPath : path.join(assignmentPath, partPath);
 
   for (const [relativePath, content] of Object.entries(files)) {
+    // Pull never writes a dot path (P1), whatever the map holds.
+    if (hasDotSegment(relativePath)) { continue; }
     validatePath(basePath, relativePath);
+    // Nor through a link into one (P2); the rest of the map is still written.
+    if (await skipHiddenTarget(basePath, relativePath, assignmentName, 'write', events)) {
+      hiddenSkipped.push(relativePath);
+      continue;
+    }
     await writeFileUnderBase(basePath, relativePath, content);
 
     const dirPath = path.dirname(path.join(basePath, relativePath));
@@ -824,6 +898,7 @@ async function writeFilesToDirectory(
       }
     }
   }
+  return hiddenSkipped;
 }
 
 /**
@@ -967,8 +1042,15 @@ async function importAssignment(
     const detectedDirs = fileCount > 0 ? detectDirectories(files) : [];
     const directories = mergeDirectories(downloadPlan.directories, detectedDirs);
 
+    let notWritten: string[] = [];
     if (fileCount > 0 && !usedExistingContent) {
-      await writeFilesToDirectory(localAbs, partPath, files, verbose, events);
+      notWritten = await writeFilesToDirectory(localAbs, partPath, files, orphan.name, verbose, events);
+      // Recorded as misses so the directory gets INCOMPLETE_PULL_MARKER: its
+      // local copy lacks these files, and a hash would claim it is complete.
+      missingFiles.push(...notWritten.map((f) => ({
+        path: partPath === '.' ? path.join(localPath, f) : path.join(localPath, partPath, f),
+        reason: HIDDEN_TARGET_IMPORT_REASON,
+      })));
     }
 
     // An unread directory is not scaffolded: an empty local copy would claim
@@ -997,6 +1079,14 @@ async function importAssignment(
 
     if (usedExistingContent) {
       events.emit({ level: 'plain', message: `  Part ${i + 1}/${parts.length}: reused ${fileCount} existing file${fileCount === 1 ? '' : 's'} (--skip-content)` });
+    } else if (notWritten.length > 0) {
+      const written = fileCount - notWritten.length;
+      events.emit({
+        level: 'warn',
+        message: `  Part ${i + 1}/${parts.length}: wrote ${written} file${written === 1 ? '' : 's'}, ` +
+          `${notWritten.length} NOT written (a symlink makes them resolve into a dot-named path; listed above)` +
+          (partFailures.length > 0 ? `, ${partFailures.length} could NOT be downloaded (listed above)` : ''),
+      });
     } else if (partFailures.length > 0) {
       events.emit({
         level: 'warn',
@@ -1315,6 +1405,10 @@ async function walkLocalDirectory(
   return result;
 }
 
+/** History error for a directory left unsynced by a hidden-target skip (P2). */
+const HIDDEN_TARGET_NOT_WRITTEN =
+  'not written: a symlink makes some of its files resolve into a dot-named path; its stored hash was not advanced';
+
 /**
  * The skip reason for marked directories a drift check could not complete.
  * Shared with apply, which records these causes as file failures and must
@@ -1463,6 +1557,9 @@ export async function detectContentDrift(
         }
         const remoteFiles: FileMap = {};
         for (const [key, bytes] of Object.entries(fetchedFiles)) {
+          // Dot paths are never compared or written by pull (P1): `key` is relative
+          // to the part directory, so a part under `.course/` is unaffected.
+          if (hasDotSegment(key)) { continue; }
           if (!unread.has(key.split('/')[0] as DirectoryType)) { remoteFiles[key] = bytes; }
         }
         const directories = downloadPlan.directories.filter((dir) => !unread.has(dir));
@@ -1506,6 +1603,10 @@ export async function detectContentDrift(
         // locally (escaping or symlinked local path). Such a directory is not
         // complete, so its incomplete-pull marker must survive recovery.
         const omittedDirs = new Set<string>();
+        // Paths dropped because a link resolves them into a dot path: unlike
+        // other omissions they leave a directory pull cannot finish, so they
+        // travel to apply (FW1) instead of ending as a warning.
+        const hiddenTargetSkipped: string[] = [];
 
         for (const [remotePath, remoteContent] of Object.entries(remoteFiles)) {
           validatePath(localBaseAbs, remotePath);
@@ -1520,6 +1621,17 @@ export async function detectContentDrift(
               warnFn(`Skipping "${remotePath}" in content drift check for "${assignment.name}": path escapes the local part directory through a symlink`,
                 { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'escapes_part' } });
               omittedDirs.add(remotePath.split('/')[0]);
+              continue;
+            }
+            // A link that resolves into a dot path (`alias -> ../.private`):
+            // writing through it would change a dot file, which pull never
+            // does (P2). Dropped from the write map too, since apply writes
+            // that map in full.
+            if (await resolvesToHiddenTarget(localBaseAbs, remotePath)) {
+              warnFn(`Skipping "${remotePath}" in content drift check for "${assignment.name}": a symlink makes it resolve into a dot-named path`,
+                { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'hidden_target' } });
+              omittedDirs.add(remotePath.split('/')[0]);
+              hiddenTargetSkipped.push(remotePath);
               continue;
             }
             // apply writes this file through writeFileUnderBase, which refuses to
@@ -1589,6 +1701,8 @@ export async function detectContentDrift(
             skipped?.push({ assignmentName: assignment.name, reason: `could not read local ${unreadable}; it was not compared` });
           }
           for (const relativePath of walked.files) {
+            // A local dot path is never planned for deletion (P1).
+            if (hasDotSegment(relativePath)) { continue; }
             if (remoteFiles[relativePath] !== undefined) { continue; }
             // Under a Vocareum-managed link the remote content is unreadable,
             // not deleted: never plan an unlink there. Report the check as
@@ -1596,6 +1710,15 @@ export async function detectContentDrift(
             const underLink = managedLinkCovering(relativePath, managedLinks);
             if (underLink !== undefined) {
               shadowedByLink.add(underLink);
+              continue;
+            }
+            // Reached through a link into a dot path: unlinking it would
+            // delete a dot file (P2).
+            if (await resolvesToHiddenTarget(localBaseAbs, relativePath)) {
+              warnFn(`Skipping "${relativePath}" in content drift check for "${assignment.name}": a symlink makes it resolve into a dot-named path`,
+                { code: 'symlink_skipped', data: { assignment: assignment.name, path: relativePath, reason: 'hidden_target' } });
+              omittedDirs.add(relativePath.split('/')[0]);
+              hiddenTargetSkipped.push(relativePath);
               continue;
             }
             fileDiffs.push({ filePath: relativePath, status: 'deleted' });
@@ -1661,7 +1784,10 @@ export async function detectContentDrift(
         // A still-incomplete directory with nothing else to change must still
         // reach apply, or its failed recovery leaves no publish_history entry
         // (AGENTS.md #9) and a mixed run can record plain success.
-        if (fileDiffs.length > 0 || incompleteDirectories.length > 0 || stillIncomplete.length > 0) {
+        // A hidden-target skip must reach apply too: with nothing else to
+        // change the run would otherwise read as clean (exit 0).
+        if (fileDiffs.length > 0 || incompleteDirectories.length > 0 || stillIncomplete.length > 0 ||
+            hiddenTargetSkipped.length > 0) {
           partsDrift.push({
             partId: configPart.part_id,
             partName: configPart.name ?? 'Part',
@@ -1672,6 +1798,7 @@ export async function detectContentDrift(
             directoryReads: Object.fromEntries(reads),
             ...(incompleteDirectories.length > 0 ? { incompleteDirectories } : {}),
             ...(stillIncomplete.length > 0 ? { stillIncompleteDirectories: stillIncomplete } : {}),
+            ...(hiddenTargetSkipped.length > 0 ? { hiddenTargetSkipped: [...hiddenTargetSkipped].sort() } : {}),
           });
         }
       }
@@ -1802,6 +1929,7 @@ export async function applyPull(
     directoriesNotRead: 0,
     importsFailed: 0,
     hashesRefreshed: 0,
+    filesNotWritten: 0,
   };
 
   const newAssignments: Partial<Assignment>[] = [];
@@ -1876,13 +2004,18 @@ export async function applyPull(
             // clean success: this is the line a 1,386-file loss hid behind.
             // An unread directory is not a file: count and say it apart.
             const unreadDirs = missingFiles.filter((f) => f.reason === UNREAD_IMPORT_REASON).length;
-            const fileMisses = missingFiles.length - unreadDirs;
+            const notWritten = missingFiles.filter((f) => f.reason === HIDDEN_TARGET_IMPORT_REASON).length;
+            const fileMisses = missingFiles.length - unreadDirs - notWritten;
             result.filesNotDownloaded += fileMisses;
             result.directoriesNotRead += unreadDirs;
+            result.filesNotWritten += notWritten;
             importMisses.push(...missingFiles);
             const what: string[] = [];
             if (fileMisses > 0) {
               what.push(`${fileMisses} file${fileMisses === 1 ? '' : 's'} could not be downloaded`);
+            }
+            if (notWritten > 0) {
+              what.push(`${notWritten} file${notWritten === 1 ? '' : 's'} not written (a symlink makes them resolve into a dot-named path)`);
             }
             if (unreadDirs > 0) {
               what.push(`${unreadDirs} director${unreadDirs === 1 ? 'y' : 'ies'} Vocareum reports absent were not read`);
@@ -2117,6 +2250,19 @@ export async function applyPull(
             error: 'still incomplete: some remote files could not be written locally; push still refuses it',
           });
         }
+        for (const filePath of partDrift.hiddenTargetSkipped ?? []) {
+          events.emit({ level: 'plain', message: `    ! ${filePath} (not written: a symlink makes it resolve into a dot-named path)` });
+        }
+        // Not written whatever the user chooses: no answer lets pull write
+        // these, so the run is partial (exit 6) and never reads as clean.
+        result.filesNotWritten += partDrift.hiddenTargetSkipped?.length ?? 0;
+        for (const dir of new Set((partDrift.hiddenTargetSkipped ?? []).map((f) => f.split('/')[0]))) {
+          stillIncompleteSeen.push({
+            type: 'file',
+            id: path.join(drift.assignmentPath, partDrift.partPath === '.' ? '' : partDrift.partPath, dir),
+            error: HIDDEN_TARGET_NOT_WRITTEN,
+          });
+        }
       }
 
       const action = await resolver.resolveContentDriftAction(issue);
@@ -2143,13 +2289,22 @@ export async function applyPull(
           const { first, blocked } = splitWritesByDeletion(partDrift.remoteFiles, deletedPaths);
           const assignmentAbs = path.resolve(workspaceRoot, drift.assignmentPath);
 
-          await writeFilesToDirectory(assignmentAbs, partDrift.partPath, first, verbose, events);
+          // Paths skipped at write time because a symlink now resolves them
+          // into a dot path (P2): the tree changed since planning.
+          const hiddenSkipped = await writeFilesToDirectory(
+            assignmentAbs, partDrift.partPath, first, drift.assignmentName, verbose, events);
 
           for (const filePath of deletedPaths) {
-            await unlinkDeletedFile(localBaseAbs, filePath, verbose, events);
+            const { hiddenTarget } = await unlinkDeletedFile(localBaseAbs, filePath, drift.assignmentName, verbose, events);
+            if (hiddenTarget) { hiddenSkipped.push(filePath); }
           }
 
-          await writeFilesToDirectory(assignmentAbs, partDrift.partPath, blocked, verbose, events);
+          hiddenSkipped.push(...await writeFilesToDirectory(
+            assignmentAbs, partDrift.partPath, blocked, drift.assignmentName, verbose, events));
+          result.filesNotWritten += hiddenSkipped.length;
+          // Planning-time skips were counted above; their directories are
+          // left unsynced below exactly like write-time ones.
+          hiddenSkipped.push(...(partDrift.hiddenTargetSkipped ?? []));
 
           // Scaffold the part's configured directories (parity with import): any
           // declared directory that is empty on the remote — so it received no
@@ -2178,6 +2333,17 @@ export async function applyPull(
               type: 'file',
               id: path.join(localBasePath, dir),
               error: 'still incomplete: some remote files could not be written locally; push still refuses it',
+            });
+          }
+          // A directory with a write-time skip does not match the remote: its
+          // stored hash is not advanced, and the run records a failure
+          // (AGENTS.md #9), so it reports partial.
+          for (const dir of new Set(hiddenSkipped.map((f) => f.split('/')[0] as DirectoryType))) {
+            directories.delete(dir);
+            driftStillIncomplete.push({
+              type: 'file',
+              id: path.join(localBasePath, dir),
+              error: HIDDEN_TARGET_NOT_WRITTEN,
             });
           }
 

@@ -148,6 +148,9 @@ export interface DownloadBudget {
   walkFetched?: Set<DirectoryType>;
   /** How the part's layout was established, for the `directory_unreachable` text. */
   layoutSource?: LayoutSource;
+  /** Send `includeHidden=true` on listings and the zip start, and keep dot
+   *  paths in the zip staging filter. Absent or false: a read as in 1.7. */
+  hidden?: boolean;
 }
 
 function resolveDownloadLimits(limits?: Partial<DownloadContentLimits>): DownloadContentLimits {
@@ -952,6 +955,9 @@ export function downloadContent(
     /** Receives each declared directory the API reported absent (page 0
      *  "doesn't exist"). An empty directory is not absent. */
     absentDirectories?: DirectoryType[];
+    /** Read dot-named entries too: listings and the zip start send
+     *  `includeHidden=true`. Default false. Pull never sets it. */
+    hidden?: boolean;
     /** Receives each declared directory for which at least one `?filename=`
      *  request succeeded, zero bytes included (a failed one brings no bytes). */
     walkFetchedDirectories?: Set<DirectoryType>;
@@ -971,6 +977,7 @@ export function downloadContent(
       absentDirectories: options?.absentDirectories,
       walkFetched: options?.walkFetchedDirectories,
       layoutSource,
+      hidden: options?.hidden === true ? true : undefined,
       isExcluded: options?.excludePatterns !== undefined && options.excludePatterns.length > 0
         ? compileExcludedPathMatcher(options.excludePatterns)
         : undefined,
@@ -1065,7 +1072,8 @@ async function recordZipOnlyMiss(
     return;
   }
   const listing = await listDirectory(
-    client, courseId, assignmentId, partId, baseApiPath, true, directory, budget.layoutSource
+    client, courseId, assignmentId, partId, baseApiPath, true, directory, budget.layoutSource,
+    budget.hidden === true
   );
   if (listing.absent) {
     budget.absentDirectories?.push(directory);
@@ -1109,12 +1117,13 @@ async function downloadDirectoryTree(
     entries = preListed;
   } else if (relativePath === '') {
     const listing = await listDirectory(
-      client, courseId, assignmentId, partId, apiDirPath, true, directory, budget.layoutSource
+      client, courseId, assignmentId, partId, apiDirPath, true, directory, budget.layoutSource,
+      budget.hidden === true
     );
     if (listing.absent) { budget.absentDirectories?.push(directory); }
     entries = listing.entries;
   } else {
-    entries = await listFilesByApiPath(client, courseId, assignmentId, partId, apiDirPath);
+    entries = await listFilesByApiPath(client, courseId, assignmentId, partId, apiDirPath, budget.hidden === true);
   }
 
   for (const entry of entries) {
@@ -1174,7 +1183,7 @@ async function downloadDirectoryTree(
       // and must be walked (or recorded as cut off), never kept as an empty file.
       if (isEmptyContent(content)) {
         const childEntries = await listFilesByApiPath(
-          client, courseId, assignmentId, partId, `${baseApiPath}/${entryRelPath}`
+          client, courseId, assignmentId, partId, `${baseApiPath}/${entryRelPath}`, budget.hidden === true
         );
         if (childEntries.length > 0) {
           await descend(childEntries);
@@ -1199,7 +1208,8 @@ async function downloadDirectoryTree(
         let childListing: { entries: FileInfo[]; absent: boolean };
         try {
           childListing = await listDirectory(
-            client, courseId, assignmentId, partId, `${baseApiPath}/${entryRelPath}`, false
+            client, courseId, assignmentId, partId, `${baseApiPath}/${entryRelPath}`, false,
+            undefined, undefined, budget.hidden === true
           );
         } catch (listError) {
           // Strict mode: throw the listing's own error, so its category (an
@@ -1450,8 +1460,11 @@ async function listFilesByApiPath(
   assignmentId: string,
   partId: string,
   apiDirPath: string,
+  hidden = false,
 ): Promise<FileInfo[]> {
-  return (await listDirectory(client, courseId, assignmentId, partId, apiDirPath, false)).entries;
+  return (await listDirectory(
+    client, courseId, assignmentId, partId, apiDirPath, false, undefined, undefined, hidden
+  )).entries;
 }
 
 /**
@@ -1467,11 +1480,14 @@ async function fetchListPage(
   url: string,
   apiDirPath: string,
   page: number,
+  hidden = false,
 ): Promise<{ parsed: ParsedFileEntry[]; raw: unknown[] }> {
   const response = await client.request<unknown>({
     method: 'GET',
     url,
-    params: page === 0 ? { dir: apiDirPath, list: true } : { dir: apiDirPath, list: true, page },
+    params: {
+      dir: apiDirPath, list: true, ...(page === 0 ? {} : { page }), ...(hidden ? { includeHidden: true } : {}),
+    },
   });
   return { parsed: parseFileListResponse(response), raw: extractRawEntries(response) };
 }
@@ -1498,6 +1514,7 @@ async function listDirectory(
   directory?: DirectoryType,
   /** How the layout behind `apiDirPath` was established (diagnostic text and data). */
   layoutSource?: LayoutSource,
+  hidden = false,
 ): Promise<{ entries: FileInfo[]; absent: boolean }> {
   const url = `/courses/${courseId}/assignments/${assignmentId}/parts/${partId}/files`;
 
@@ -1526,7 +1543,7 @@ async function listDirectory(
           `stopping rather than reading it as complete`
         );
       }
-      const { parsed: batch } = await fetchListPage(client, url, apiDirPath, page);
+      const { parsed: batch } = await fetchListPage(client, url, apiDirPath, page, hidden);
       if (batch.length === 0) { break; }
       let added = 0;
       for (const entry of batch) {
@@ -1642,6 +1659,7 @@ export async function probeRemoteDirectory(
  *
  * @param counter - Shared budget; `remaining` drops by one per name read. Once it
  *   goes below 0 the collector stops and returns `complete: false`.
+ * @param hidden - Send `includeHidden=true` on every page (default: not sent).
  * @returns The names, whether the listing was read to its end, the raw page
  *   bodies' entries (for the root guard), and each name's listed size.
  */
@@ -1652,6 +1670,7 @@ export async function listDirectoryBounded(
   partId: string,
   apiDirPath: string,
   counter: { remaining: number },
+  hidden = false,
 ): Promise<{ names: string[]; complete: boolean; rawPages: unknown[][]; sizes: Map<string, number> }> {
   const url = `/courses/${courseId}/assignments/${assignmentId}/parts/${partId}/files`;
   const names: string[] = [];
@@ -1665,7 +1684,7 @@ export async function listDirectoryBounded(
         `stopping rather than reading it as complete`
       );
     }
-    const { parsed: batch, raw } = await fetchListPage(client, url, apiDirPath, page);
+    const { parsed: batch, raw } = await fetchListPage(client, url, apiDirPath, page, hidden);
     if (batch.length === 0) {
       // Only a truly empty page ends the listing. A page whose elements all
       // failed to parse is not the terminator: keep it (the root guard

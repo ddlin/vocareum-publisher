@@ -9,7 +9,7 @@ import axios from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as content from '../../src/api/content';
 import { newZipPartState, type ZipPartState } from '../../src/api/zip-directory';
-import { verifyDirectory, type VerifyOutcome } from '../../src/core/layout-verification';
+import { readRemoteDirectory, verifyDirectory, type VerifyOutcome } from '../../src/core/layout-verification';
 import { publishExcludePatterns } from '../../src/core/local-scan';
 import { ELITE_LAYOUT_DIRECTORIES, type PartLayout } from '../../src/core/part-layout';
 import type { ServiceEvent } from '../../src/core/services/event-sink';
@@ -105,7 +105,7 @@ describe('verifyDirectory: the read', () => {
     const state = newZipPartState();
     const r = await verify(tree, 'scripts', hashFileMap({ 'run.sh': 'echo' }), { zipState: state, timeoutMs: 120_000 });
 
-    expect(r.outcome).toEqual({ verified: true });
+    expect(r.outcome).toMatchObject({ verified: true });
     expect(r.events[0]).toEqual({ level: 'info', message: "Checking Vocareum's copy of scripts before replacing it..." });
     expect(downloadSpy).toHaveBeenCalledTimes(1);
     const args = downloadSpy.mock.calls[0];
@@ -118,6 +118,7 @@ describe('verifyDirectory: the read', () => {
     expect(options.managedLinks).toEqual([]);
     expect(options.absentDirectories).toEqual([]);
     expect(options.walkFetchedDirectories).toBeInstanceOf(Set);
+    expect(options.hidden).toBe(true);
     expect(options).not.toHaveProperty('strict');
     expect(tree.requests('start')).toHaveLength(1);
     expect(tree.requests('fetch')).toEqual([]);
@@ -128,7 +129,7 @@ describe('verifyDirectory: the read', () => {
     const r = await verify(tree, 'startercode', hashFileMap({ 'a.txt': 'a' }), {
       pushExcludePatterns: publishExcludePatterns({ publish_options: { exclude_patterns: ['*.pyc', 'venv'] } } as never),
     });
-    expect(r.outcome).toEqual({ verified: true });
+    expect(r.outcome).toMatchObject({ verified: true });
     const options = downloadSpy.mock.calls[0][7]!;
     expect(options).not.toHaveProperty('excludePatterns');
     expect(tree.requests('start')).toHaveLength(1);
@@ -139,7 +140,7 @@ describe('verifyDirectory: the read', () => {
     try {
       const tree = new FakeVocareumTree().file('/voc/startercode/a.txt', 'a');
       const r = await verify(tree, 'startercode', hashFileMap({ 'a.txt': 'a' }));
-      expect(r.outcome).toEqual({ verified: true });
+      expect(r.outcome).toMatchObject({ verified: true });
       expect(tree.requests('start').map((e) => e.path)).toEqual(['/voc/startercode']);
     } finally {
       vi.unstubAllEnvs();
@@ -153,7 +154,7 @@ describe('verifyDirectory: rule 2 (every entry a regular file) and rule 3 (hash)
       .file('/resource/lib/x.py', 'x')
       .link('/resource/lib/publicdata');
     const r = await verify(tree, 'lib', hashFileMap({ 'x.py': 'x' }));
-    expect(r.outcome).toEqual({ verified: true });
+    expect(r.outcome).toMatchObject({ verified: true });
   });
 
   it('S25: asnlib/publicdata on the remote is ignored → verified', async () => {
@@ -161,7 +162,7 @@ describe('verifyDirectory: rule 2 (every entry a regular file) and rule 3 (hash)
       .file('/resource/asnlib/a.txt', 'a')
       .link('/resource/asnlib/publicdata');
     const r = await verify(tree, 'asnlib', hashFileMap({ 'a.txt': 'a' }));
-    expect(r.outcome).toEqual({ verified: true });
+    expect(r.outcome).toMatchObject({ verified: true });
   });
 
   it('S25: another omitted file (an unreadable link) → not verified (zip, its failure reason)', async () => {
@@ -241,7 +242,7 @@ describe('verifyDirectory: rule 2 (every entry a regular file) and rule 3 (hash)
       .file('/voc/startercode/a.txt', 'a')
       .file('/voc/startercode/s/t/b.txt', 'b');
     const r = await verify(tree, 'startercode', hashFileMap({ 'a.txt': 'a', 's/t/b.txt': 'b' }));
-    expect(r.outcome).toEqual({ verified: true });
+    expect(r.outcome).toMatchObject({ verified: true });
   });
 
   it('S58: a managed-link name replaced by a regular file carried in the zip → hashed normally', async () => {
@@ -249,7 +250,7 @@ describe('verifyDirectory: rule 2 (every entry a regular file) and rule 3 (hash)
       .file('/resource/lib/x.py', 'x')
       .file('/resource/lib/publicdata', 'now a file');
     const ok = await verify(tree, 'lib', hashFileMap({ 'x.py': 'x', publicdata: 'now a file' }));
-    expect(ok.outcome).toEqual({ verified: true });
+    expect(ok.outcome).toMatchObject({ verified: true });
     expect(tree.requests('fetch')).toEqual([]);
     vi.restoreAllMocks();
 
@@ -331,7 +332,7 @@ describe('verifyDirectory: rule 1 (a complete zip read, no bytes from ?filename=
       .file('/resource/asnlib/a.txt', 'a')
       .dir('/resource/asnlib/sub');
     const r = await verify(tree, 'asnlib', hashFileMap({ 'a.txt': 'a' }));
-    expect(r.outcome).toEqual({ verified: true });
+    expect(r.outcome).toMatchObject({ verified: true });
     expect(tree.requests('fetch').map((e) => e.path)).toEqual(['asnlib/sub']);
   });
 
@@ -351,7 +352,7 @@ describe('verifyDirectory: absent and empty directories', () => {
   it('S40: an empty listing in the layout + the empty digest under part L → verified, no zip start', async () => {
     const tree = new FakeVocareumTree({ architecture: 'elite' }).dir('/resource/scripts');
     const r = await verify(tree, 'scripts', EMPTY);
-    expect(r.outcome).toEqual({ verified: true });
+    expect(r.outcome).toMatchObject({ verified: true });
     expect(tree.requests('start')).toEqual([]);
   });
 
@@ -364,7 +365,7 @@ describe('verifyDirectory: absent and empty directories', () => {
   it('S40: a name outside the layout that lists empty → verified (it exists)', async () => {
     const tree = new FakeVocareumTree({ architecture: 'elite' }).dir('/resource/docs');
     const r = await verify(tree, 'docs', EMPTY);
-    expect(r.outcome).toEqual({ verified: true });
+    expect(r.outcome).toMatchObject({ verified: true });
     expect(tree.requests('start')).toEqual([]);
   });
 
@@ -377,7 +378,7 @@ describe('verifyDirectory: absent and empty directories', () => {
 
   it('S40: a layout directory reported absent under part L counts as empty → verified on the empty digest only', async () => {
     const tree = new FakeVocareumTree({ architecture: 'elite' });
-    expect((await verify(tree, 'scripts', EMPTY)).outcome).toEqual({ verified: true });
+    expect((await verify(tree, 'scripts', EMPTY)).outcome).toMatchObject({ verified: true });
     vi.restoreAllMocks();
     const tree2 = new FakeVocareumTree({ architecture: 'elite' });
     expect((await verify(tree2, 'scripts', hashFileMap({ 'run.sh': 'echo' }))).outcome)
@@ -414,12 +415,68 @@ describe('verifyDirectory: one ZipPartState per part', () => {
       .file('/voc/startercode/a.txt', 'a')
       .file('/voc/data/a.txt', 'a');
     const first = await verify(tree, 'startercode', hashFileMap({ 'a.txt': 'a' }), { zipState: state });
-    expect(first.outcome).toEqual({ verified: true });
+    expect(first.outcome).toMatchObject({ verified: true });
     vi.restoreAllMocks();
 
     const second = await verify(tree, 'data', hashFileMap({ 'a.txt': 'a' }), { zipState: state });
     expect(second.outcome).toEqual({ verified: false, check: 'zip', reason: 'object_stale' });
     expect(state.quarantined).toBe(true);
     expect(tree.requests('fetch')).toEqual([]);
+  });
+});
+
+describe('verifyDirectory: dot-named files (V1, W1, W4)', () => {
+  /** A read that returns the dot entries only when asked for them, as the API does. */
+  function hiddenAware(visible: Record<string, string>, dots: Record<string, string>): void {
+    downloadSpy.mockImplementationOnce(async (_c, _a, _b, _p, _d, _arch, _src, options) => {
+      const out: Record<string, Buffer> = {};
+      for (const [k, v] of Object.entries({ ...visible, ...(options?.hidden === true ? dots : {}) })) { out[k] = Buffer.from(v); }
+      return out;
+    });
+  }
+
+  it('H13: untrusted dir, remote .top, stored hash without it → mismatch', async () => {
+    hiddenAware({ 'scripts/run.sh': 'echo' }, { 'scripts/.top': 'x' });
+    const r = await verify(new FakeVocareumTree({ architecture: 'elite' }), 'scripts', hashFileMap({ 'run.sh': 'echo' }));
+    expect(r.outcome).toMatchObject({ verified: false, check: 'mismatch' });
+  });
+
+  it('H14: local .env in Git, stored hash including it, remote .env identical → verified, remotePaths has .env', async () => {
+    hiddenAware({ 'scripts/run.sh': 'echo' }, { 'scripts/.env': 'K=1' });
+    const r = await verify(new FakeVocareumTree({ architecture: 'elite' }), 'scripts', hashFileMap({ 'run.sh': 'echo', '.env': 'K=1' }));
+    expect(r.outcome.verified).toBe(true);
+    expect((r.outcome as { remotePaths: string[] }).remotePaths.sort()).toEqual(['.env', 'run.sh']);
+  });
+
+  it('H14b: a hidden read flows end to end: zip start carries includeHidden and a dot entry survives', async () => {
+    const tree = new FakeVocareumTree({ architecture: 'elite' })
+      .file('/resource/scripts/run.sh', 'echo')
+      .file('/resource/scripts/.env', 'K=1');
+    const r = await verify(tree, 'scripts', hashFileMap({ 'run.sh': 'echo', '.env': 'K=1' }));
+    expect(tree.startParams).toHaveLength(1);
+    expect(tree.startParams[0].includeHidden).toBe(true);
+    expect(r.outcome).toEqual({ verified: true, remotePaths: expect.arrayContaining(['.env', 'run.sh']) });
+  });
+
+  it('H21: a .git path deeper than the download limit is cut and refused, not dropped', async () => {
+    const deep = Array.from({ length: content.MAX_DOWNLOAD_DEPTH + 2 }, (_, i) => `d${i}`).join('/');
+    const tree = new FakeVocareumTree({ architecture: 'elite' })
+      .file('/resource/scripts/run.sh', 'echo')
+      .file(`/resource/scripts/.git/${deep}/obj`, 'o');
+    const r = await verify(tree, 'scripts', hashFileMap({ 'run.sh': 'echo' }));
+    expect(r.outcome).toMatchObject({ verified: false, check: 'zip' });
+  });
+
+  it('readRemoteDirectory never throws: a listing throw is { ok: false, check: "zip" }', async () => {
+    const tree = new FakeVocareumTree().file('/voc/startercode/a.txt', 'a');
+    tree.intercept = (kind) => (kind === 'list' ? new Error('socket hang up') : undefined);
+    const inst = install(tree);
+    vi.spyOn(axios, 'create').mockReturnValue(inst.http);
+    const read = await drive(readRemoteDirectory({
+      client: inst.client, courseId: COURSE, assignmentId: ASSIGNMENT, partId: PART,
+      dir: 'startercode', layout: CONTAINER_CONFIG, zipState: newZipPartState(), timeoutMs: 600_000,
+      events: inst.client.events,
+    }));
+    expect(read).toMatchObject({ ok: false, check: 'zip' });
   });
 });

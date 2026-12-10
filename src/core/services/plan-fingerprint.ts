@@ -34,7 +34,7 @@ function canonicalizeValue(value: unknown): unknown {
  * - assignment paths, assignmentIds, templateAssignmentIds, actions, settingsPayloads
  * - part paths, partIds, contentHashes, settingsPayloads, deletePaths,
  *   reconcileDeleteDirectories, rubricPlan, rubricReadFailed, blockedDirectories
- *   (reason, check and detail), apiArchitecture, layoutSource
+ *   (reason, check and detail), guardAfterCreate, hiddenReplaced, emptyAtPlan, apiArchitecture, layoutSource
  *
  * Canonicalization:
  * 1. Sort assignments by path
@@ -84,8 +84,20 @@ export function semanticFingerprint(intent: PushIntent): string {
           blockedDirectories: part.blockedDirectories
             ? [...part.blockedDirectories]
               .sort((a, b) => a.dir.localeCompare(b.dir) || a.reason.localeCompare(b.reason))
-              .map((block) => ({ dir: block.dir, reason: block.reason, check: block.check, detail: block.detail }))
+              .map((block) => ({ dir: block.dir, reason: block.reason, check: block.check, detail: block.detail, paths: block.paths, count: block.count, copyable: block.copyable }))
             : undefined,
+          // A created part's directories are guarded after the copy (U7):
+          // the marker decides whether execution may refuse them.
+          guardAfterCreate: part.guardAfterCreate ? [...part.guardAfterCreate].sort() : undefined,
+          // An allowed replacement turns a refusal into an upload that deletes
+          // these remote dot paths (C1). Sorted by dir, so order is not identity.
+          hiddenReplaced: part.hiddenReplaced
+            ? [...part.hiddenReplaced]
+              .sort((a, b) => a.dir.localeCompare(b.dir))
+              .map((r) => ({ dir: r.dir, paths: [...r.paths].sort(), count: r.count }))
+            : undefined,
+          // Decides whether execution may upload a directory that gained files.
+          emptyAtPlan: part.emptyAtPlan ? [...part.emptyAtPlan].sort() : undefined,
           // Every upload and listing of the part goes through these paths.
           apiArchitecture: part.apiArchitecture,
           layoutSource: part.layoutSource,

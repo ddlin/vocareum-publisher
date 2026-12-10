@@ -190,6 +190,7 @@ const EMPTY_PULL_RESULT: PullResult = {
   directoriesNotRead: 0,
   importsFailed: 0,
   hashesRefreshed: 0,
+  filesNotWritten: 0,
 };
 
 /**
@@ -465,6 +466,10 @@ async function pullCommandLocked(ctx: WorkspaceContext, options: PullOptions): P
         if (pullResult.filesNotDownloaded > 0) {
           logger.plain(`  Not downloaded:  ${pullResult.filesNotDownloaded}`);
           incomplete.push(`${pullResult.filesNotDownloaded} file(s) could not be downloaded`);
+        }
+        if (pullResult.filesNotWritten > 0) {
+          logger.plain(`  Not written:     ${pullResult.filesNotWritten}`);
+          incomplete.push(`${pullResult.filesNotWritten} file(s) were not written: a symlink makes them resolve into a dot-named path`);
         }
         if (pullResult.directoriesNotRead > 0) {
           logger.plain(`  Not read:        ${pullResult.directoriesNotRead}`);

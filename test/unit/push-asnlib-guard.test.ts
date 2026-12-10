@@ -21,6 +21,7 @@ import type { PublishResult } from '../../src/types/state';
 import type { LockedSession } from '../../src/core/session';
 import { NonInteractivePrompter } from '../../src/core/services/context';
 import { planPush, executePush } from '../../src/core/services/push-service';
+import { semanticFingerprint } from '../../src/core/services/plan-fingerprint';
 import { reconcile } from '../../src/core/reconciler';
 import { calculateDirectoryHash } from '../../src/utils/files';
 import { publishExcludePatterns, PUSH_INCOMPLETE_MARKER, INCOMPLETE_PULL_MARKER } from '../../src/core/local-scan';
@@ -41,6 +42,7 @@ const m = vi.hoisted(() => ({
   updateRubrics: vi.fn(),
   syncDirectory: vi.fn(),
   readDirectory: vi.fn(),
+  downloadContent: vi.fn(),
 }));
 
 vi.mock('../../src/api/courses', () => ({ getCourse: m.getCourse, updateCourse: m.updateCourse }));
@@ -55,6 +57,13 @@ vi.mock('../../src/api/rubrics', () => ({
   listRubrics: m.listRubrics, createRubrics: m.createRubrics, updateRubrics: m.updateRubrics,
 }));
 vi.mock('../../src/core/uploader', () => ({ syncDirectory: m.syncDirectory, readDirectory: m.readDirectory }));
+// The hidden-files guard reads each planned directory before its upload (spec
+// U1). These tests are about the asnlib guard, so Vocareum's copy reads as
+// empty: no dot paths to protect. Listings (root, sync-deletes) stay real.
+vi.mock('../../src/api/content', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/api/content')>()),
+  downloadContent: m.downloadContent,
+}));
 vi.mock('../../src/utils/git', () => ({
   commitChanges: vi.fn(),
   getCommitSha: vi.fn().mockResolvedValue('abc123'),
@@ -93,6 +102,13 @@ const NO_PART_MESSAGE =
 
 interface RootRequest { url: string; page: number }
 let rootRequests: RootRequest[] = [];
+/**
+ * Root listings made after this push's copyAssignment: the hidden-files guard
+ * listing the part it just created (U7). Kept apart so `rootRequests` stays
+ * the asnlib guard's planning evidence.
+ */
+let createdRootRequests: RootRequest[] = [];
+let copiesBeforePush = 0;
 let otherRequests: string[] = [];
 /** Body for each page of the root listing; returning [] ends it. */
 let rootBody: (url: string, page: number) => unknown = pagesOf(CONTAINER);
@@ -108,7 +124,7 @@ const client = {
   request: vi.fn(async (cfg: { url: string; params?: { dir?: string; page?: number } }) => {
     if (cfg.params?.dir === '/') {
       const page = cfg.params.page ?? 0;
-      rootRequests.push({ url: cfg.url, page });
+      (m.copyAssignment.mock.calls.length > copiesBeforePush ? createdRootRequests : rootRequests).push({ url: cfg.url, page });
       return rootBody(cfg.url, page);
     }
     if (answerListings && typeof cfg.params?.dir === 'string') {
@@ -141,12 +157,14 @@ beforeEach(async () => {
   root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vocgit-asnlib-guard-')));
   await fs.writeFile(path.join(root, 'vocareum.yaml'), 'placeholder: true\n');
   rootRequests = [];
+  createdRootRequests = [];
   otherRequests = [];
   answerListings = false;
   listingDirs = [];
   uploads = [];
   syncCalls = [];
   rootBody = pagesOf(CONTAINER);
+  m.downloadContent.mockResolvedValue({});
   m.getCourse.mockResolvedValue({ id: COURSE, name: 'Course' });
   m.getAssignment.mockImplementation(async (_c: unknown, _course: string, id: string) => ({ id, name: id, courseid: COURSE }));
   m.getPart.mockImplementation(async (_c: unknown, _course: string, aid: string, pid: string) => (
@@ -243,7 +261,8 @@ interface Run {
   history: PublishHistory | undefined;
 }
 
-async function push(config: Config, req: PushRequest = {}): Promise<Run> {
+async function push(config: Config, req: PushRequest = {}, tamper?: (plan: PushPlan) => void): Promise<Run> {
+  copiesBeforePush = m.copyAssignment.mock.calls.length;
   const events: ServiceEvent[] = [];
   const ctx = {
     persistedConfig: config,
@@ -256,6 +275,7 @@ async function push(config: Config, req: PushRequest = {}): Promise<Run> {
   };
   const fullReq: PushRequest = { nonInteractive: true, ...req };
   const plan = await planPush(ctx, fullReq);
+  tamper?.(plan);
   let history: PublishHistory | undefined;
   const session = {
     applyConfigUpdate: vi.fn(async (u: { publish_history?: PublishHistory[] }) => {
@@ -401,6 +421,27 @@ describe('S32a / push guard, recovered', () => {
   });
 });
 
+describe('U6: hidden-files block emit data', () => {
+  it('directory_blocked data carries paths and count for hidden-files', async () => {
+    const { config } = await changedAsnlibWorld();
+    rootBody = pagesOf(ELITE);
+    const run = await push(config, {}, (plan) => {
+      part(plan).blockedDirectories = [
+        { dir: 'startercode', reason: 'hidden-files', paths: ['.env', 'sub/.d/'], count: 2 },
+      ];
+      plan.semanticFingerprint = semanticFingerprint(plan.intent);
+    });
+    const [blocked] = blockedEvents(run.events);
+    expect(blocked).toMatchObject({
+      level: 'error',
+      code: 'directory_blocked',
+      data: { part_id: 'p1', directory: 'startercode', reason: 'hidden-files', paths: ['.env', 'sub/.d/'], count: 2 },
+    });
+    expect(blocked.message).toContain('.env');
+    expect(run.result.success).toBe(false);
+  });
+});
+
 // ── S33 ───────────────────────────────────────────────────────────────────────
 
 describe('S33: incomplete-pull and container-asnlib blocks in one part', () => {
@@ -453,6 +494,9 @@ describe('S34: create path', () => {
 
     expect(rootRequests.filter((r) => r.page === 0).map((r) => r.url))
       .toEqual([`/courses/${COURSE}/assignments/a1/parts/p1/files`]);
+    // The hidden-files guard lists the created part once, after the copy (U7).
+    expect(createdRootRequests.filter((r) => r.page === 0).map((r) => r.url))
+      .toEqual([`/courses/${COURSE}/assignments/a2/parts/p2/files`]);
     // intent[0] is lab1 (an assignment-level update with no part work); lab2 is the create.
     expect(part(run.plan, 1).blockedDirectories).toEqual([{ dir: 'asnlib', reason: 'container-asnlib' }]);
     expect(uploads).toEqual([{ partId: 'p2', dir: 'startercode' }]);
@@ -481,6 +525,10 @@ describe('S34: create path', () => {
     } as Partial<Config['vocareum']>);
     await push(config);
     expect(rootRequests.length).toBeGreaterThan(0);
+    // The created part (destination course) is listed after the copy; the template never is.
+    for (const r of createdRootRequests) {
+      expect(r.url).toBe(`/courses/${COURSE}/assignments/a2/parts/p2/files`);
+    }
     for (const r of rootRequests) {
       expect(r.url).toBe(`/courses/${COURSE}/assignments/a1/parts/p1/files`);
       expect(r.url).not.toContain('tmpl-9');
@@ -511,7 +559,10 @@ describe('S34: create path', () => {
 
   it('S34 / create first: no configured part: refused with the no-part message, marker written, no root listed', async () => {
     const { first } = await firstPushWorld();
+    // Planning lists no root; only the hidden-files guard lists the new part after the copy (U7).
     expect(rootRequests).toEqual([]);
+    expect(createdRootRequests.filter((r) => r.page === 0).map((r) => r.url))
+      .toEqual([`/courses/${COURSE}/assignments/a1/parts/p1/files`]);
     expect(asnlibUploads()).toEqual([]);
     expect(uploads).toEqual([{ partId: 'p1', dir: 'startercode' }]);
     const [blocked] = blockedEvents(first.events);

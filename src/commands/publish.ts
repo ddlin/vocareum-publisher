@@ -42,6 +42,8 @@ export interface PublishCommandOptions extends PublishOperationOptions {
   auth?: string;
   clientId?: string;
   clientSecret?: string;
+  /** `--replace-hidden` values, already split on commas (spec C1). */
+  replaceHidden?: string[];
 }
 
 /**
@@ -224,6 +226,7 @@ async function publishCommandLocked(
       assignment: options.assignment,
       part: options.part,
       forceAll: options.forceAll ?? false,
+      replaceHidden: options.replaceHidden ?? [],
       deferDeleteResolution: true,
     };
 
