@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Pull no longer records a directory as synced after skipping a symlink in
+  it** (#30). A directory where the content check skipped a file
+  (`symlink_skipped` reasons `local_symlink` and `escapes_part`, or an
+  unreadable subdirectory) used to get a new stored hash whenever it had other
+  changes to pull, claiming it matched Vocareum. Pull now keeps the old hash,
+  drops the stored trust in Vocareum's copy so the next push verifies first,
+  counts the file under `Not written:` (`applied.filesNotWritten`) and exits 6.
+  A skip in a directory with nothing else to pull stays a warning.
+- A broken symlink pointing outside the part is now reported as `escapes_part`
+  when pull checks for changes, instead of failing when pull writes the file.
+
+### Changed
+- A local symlink to another file in the part is read through and compared. When
+  it matches Vocareum's file, pull no longer skips it or warns.
+
 ## [1.8.0] — 2026-12-10
 
 ### Added

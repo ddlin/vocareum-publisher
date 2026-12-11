@@ -33,9 +33,12 @@ export async function deepestExistingRealpath(targetAbs: string): Promise<string
 }
 
 /**
- * True when a target path is lexically inside the base and its deepest existing
- * filesystem ancestor realpaths inside the base. Use for user/API supplied
- * paths before reads, writes, uploads, or deletes.
+ * True when a target path is lexically inside the base and, with links
+ * followed, lands inside the base. Use for user/API supplied paths before
+ * reads, writes, uploads, or deletes. A dangling link on the way is followed by
+ * its link text (as {@link resolvesToHiddenTarget} does), so a link to a
+ * missing file outside the part is not confined: judging only the deepest
+ * existing ancestor would have walked up past the link and passed it (#30).
  */
 export async function isPathConfinedToBase(basePath: string, targetPath: string): Promise<boolean> {
   const baseAbs = path.resolve(basePath);
@@ -52,7 +55,12 @@ export async function isPathConfinedToBase(basePath: string, targetPath: string)
     return false;
   }
 
-  const targetReal = await deepestExistingRealpath(targetAbs);
+  let targetReal: string;
+  try {
+    targetReal = await followDanglingLinks(targetAbs);
+  } catch {
+    targetReal = await deepestExistingRealpath(targetAbs);
+  }
   return targetReal === baseReal || targetReal.startsWith(baseReal + path.sep);
 }
 

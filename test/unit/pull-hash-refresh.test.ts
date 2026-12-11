@@ -379,14 +379,25 @@ describe('hash refresh: service', () => {
     }
   });
 
-  it('rule 1: an omitted remote file (local path is a symlink) disqualifies the directory', async () => {
+  it('rule 1: an omitted remote file (local symlink with different content) disqualifies the directory', async () => {
+    const { withVenv } = await setupVenv();
+    await put('asn1/target.txt', 'T');
+    await fs.symlink('../target.txt', abs('asn1/data/linked.txt'));
+    mockDownloadContent.mockResolvedValue({ 'data/a.txt': Buffer.from('same'), 'data/linked.txt': Buffer.from('REMOTE') });
+    const { inspection } = await inspect(makeConfig({ state: { [KEY]: withVenv } }));
+    expect(inspection.contentDrift).toEqual([]);
+    expect(inspection.hashRefresh).toEqual([]);
+  });
+
+  it('#30: a local symlink in the part with the same content as the remote file is compared, not skipped', async () => {
     const { withVenv } = await setupVenv();
     await put('asn1/target.txt', 'T');
     await fs.symlink('../target.txt', abs('asn1/data/linked.txt'));
     mockDownloadContent.mockResolvedValue({ 'data/a.txt': Buffer.from('same'), 'data/linked.txt': Buffer.from('T') });
-    const { inspection } = await inspect(makeConfig({ state: { [KEY]: withVenv } }));
+    const { inspection, events } = await inspect(makeConfig({ state: { [KEY]: withVenv } }));
     expect(inspection.contentDrift).toEqual([]);
-    expect(inspection.hashRefresh).toEqual([]);
+    expect(events.events.filter((e) => e.code === 'symlink_skipped')).toEqual([]);
+    expect(inspection.hashRefresh.map((r) => r.stateKey)).toEqual([KEY]);
   });
 
   it('a dangling local symlink is ignored by the comparison (as before) but blocks the refresh', async () => {

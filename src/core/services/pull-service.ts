@@ -444,9 +444,23 @@ export interface PartContentDrift {
    *  them as not written, keeps the stored hash and records a failure, the
    *  same as a write-time skip. */
   hiddenTargetSkipped?: string[];
+  /** Paths this check skipped for another reason: a symlink out of the part
+   *  (`escapes_part`, dangling links included), a local symlink whose content
+   *  differs from the remote file (`local_symlink`), or a local subdirectory
+   *  it could not read. A directory holding one is not proven to match
+   *  Vocareum, so apply never stores a new hash for it (#30). A skip alone
+   *  does not make the run partial; a directory that also has changes to
+   *  pull records a failure instead of a hash. */
+  unsyncedSkips?: UnsyncedSkip[];
   /** What the check's read of each directory proves, for the `content_source`
    *  apply writes beside a hash. Never serialized. */
   directoryReads?: Partial<Record<DirectoryType, DirectoryRead>>;
+}
+
+/** A path a content-drift check skipped, and why (see `unsyncedSkips`). */
+export interface UnsyncedSkip {
+  path: string;
+  reason: 'escapes_part' | 'local_symlink' | 'unreadable';
 }
 
 /** Represents content drift for an assignment */
@@ -536,9 +550,11 @@ export interface PullResult {
   importsFailed: number;
   /** Directories whose stored hash was refreshed (no files written). */
   hashesRefreshed: number;
-  /** Files (import) and paths (content-drift apply) skipped at write time
-   *  because a symlink made them resolve into a dot-named path (P2). Their
-   *  directories are not recorded as complete, and the run is partial. */
+  /** Files (import) and paths (content-drift apply) not written because of a
+   *  symlink: one resolving into a dot-named path (P2), or, in a directory with
+   *  other changes pulled, one escaping the part or differing from the remote
+   *  file (#30). Their directories are not recorded as complete, and the run
+   *  is partial. */
   filesNotWritten: number;
 }
 
@@ -1406,6 +1422,10 @@ async function walkLocalDirectory(
 }
 
 /** History error for a directory left unsynced by a hidden-target skip (P2). */
+/** History error for a directory left unsynced by another drift-check skip (#30). */
+const SKIPPED_NOT_SYNCED =
+  'not synced: a symlink or unreadable path in it was skipped, so it may not match Vocareum; its stored hash was not advanced';
+
 const HIDDEN_TARGET_NOT_WRITTEN =
   'not written: a symlink makes some of its files resolve into a dot-named path; its stored hash was not advanced';
 
@@ -1607,6 +1627,8 @@ export async function detectContentDrift(
         // other omissions they leave a directory pull cannot finish, so they
         // travel to apply (FW1) instead of ending as a warning.
         const hiddenTargetSkipped: string[] = [];
+        // Other skips (#30): they leave their directory unproven.
+        const unsyncedSkips: UnsyncedSkip[] = [];
 
         for (const [remotePath, remoteContent] of Object.entries(remoteFiles)) {
           validatePath(localBaseAbs, remotePath);
@@ -1621,6 +1643,7 @@ export async function detectContentDrift(
               warnFn(`Skipping "${remotePath}" in content drift check for "${assignment.name}": path escapes the local part directory through a symlink`,
                 { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'escapes_part' } });
               omittedDirs.add(remotePath.split('/')[0]);
+              unsyncedSkips.push({ path: remotePath, reason: 'escapes_part' });
               continue;
             }
             // A link that resolves into a dot path (`alias -> ../.private`):
@@ -1645,9 +1668,19 @@ export async function detectContentDrift(
               localIsSymlink = (await fsp.lstat(localPath)).isSymbolicLink();
             } catch { /* ENOENT (e.g. locally-deleted path) → not a symlink */ }
             if (localIsSymlink) {
+              // The link stays in the part (checked above): read through it.
+              // Same bytes need no write, so the directory is still in sync;
+              // only a difference pull cannot write leaves it unsynced (#30).
+              let sameContent = false;
+              try {
+                const linked = await fsp.readFile(localPath);
+                sameContent = linked.equals(Buffer.isBuffer(remoteContent) ? remoteContent : Buffer.from(remoteContent));
+              } catch { /* dangling, or a directory: not the same file */ }
+              if (sameContent) { continue; }
               warnFn(`Skipping "${remotePath}" in content drift check for "${assignment.name}": local path is a symlink and cannot be safely overwritten`,
                 { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'local_symlink' } });
               omittedDirs.add(remotePath.split('/')[0]);
+              unsyncedSkips.push({ path: remotePath, reason: 'local_symlink' });
               continue;
             }
           }
@@ -1681,6 +1714,7 @@ export async function detectContentDrift(
             unproven.add(dir);
             warnFn(`Skipping "${dir}/" in content drift check for "${assignment.name}": path escapes the local part directory through a symlink`,
               { code: 'symlink_skipped', data: { assignment: assignment.name, path: `${dir}/`, reason: 'escapes_part' } });
+            unsyncedSkips.push({ path: `${dir}/`, reason: 'escapes_part' });
             continue;
           }
 
@@ -1694,11 +1728,16 @@ export async function detectContentDrift(
             // reason. Not silent: it was the one symlink skip with no warning.
             warnFn(`Skipping "${relativePath}" in content drift check for "${assignment.name}": path escapes the local part directory through a symlink`,
               { code: 'symlink_skipped', data: { assignment: assignment.name, path: relativePath, reason: 'escapes_part' } });
+            // Also reached by the remote-file loop when Vocareum has it.
+            if (!unsyncedSkips.some((s) => s.path === relativePath)) {
+              unsyncedSkips.push({ path: relativePath, reason: 'escapes_part' });
+            }
           }
           for (const unreadable of walked.errors) {
             // Its files were not compared: the check is incomplete, not clean.
             warnFn(`Could not read local "${unreadable}" in content drift check for "${assignment.name}"; it was not compared`);
             skipped?.push({ assignmentName: assignment.name, reason: `could not read local ${unreadable}; it was not compared` });
+            unsyncedSkips.push({ path: unreadable, reason: 'unreadable' });
           }
           for (const relativePath of walked.files) {
             // A local dot path is never planned for deletion (P1).
@@ -1799,6 +1838,7 @@ export async function detectContentDrift(
             ...(incompleteDirectories.length > 0 ? { incompleteDirectories } : {}),
             ...(stillIncomplete.length > 0 ? { stillIncompleteDirectories: stillIncomplete } : {}),
             ...(hiddenTargetSkipped.length > 0 ? { hiddenTargetSkipped: [...hiddenTargetSkipped].sort() } : {}),
+            ...(unsyncedSkips.length > 0 ? { unsyncedSkips } : {}),
           });
         }
       }
@@ -2344,6 +2384,30 @@ export async function applyPull(
               type: 'file',
               id: path.join(localBasePath, dir),
               error: HIDDEN_TARGET_NOT_WRITTEN,
+            });
+          }
+          // A directory with another skip is not proven to match Vocareum
+          // either (#30). Only one this pull would otherwise hash is a
+          // failure: a skip in a directory with nothing else to pull keeps
+          // its stored hash and stays a warning.
+          const skipsByDir = new Map<DirectoryType, UnsyncedSkip[]>();
+          for (const skip of partDrift.unsyncedSkips ?? []) {
+            const dir = skip.path.split('/')[0] as DirectoryType;
+            skipsByDir.set(dir, [...(skipsByDir.get(dir) ?? []), skip]);
+          }
+          for (const [dir, skips] of skipsByDir) {
+            if (!directories.has(dir)) { continue; }
+            directories.delete(dir);
+            // Files were just written into it, so Vocareum's copy no longer
+            // matches what any stored source vouches for: drop the trust, and
+            // the next push verifies before it replaces the directory.
+            sourceWrites.set(path.join(localBasePath, dir), null);
+            // Unreadable directories already made the run partial at the check.
+            result.filesNotWritten += skips.filter((s) => s.reason !== 'unreadable').length;
+            driftStillIncomplete.push({
+              type: 'file',
+              id: path.join(localBasePath, dir),
+              error: SKIPPED_NOT_SYNCED,
             });
           }
 

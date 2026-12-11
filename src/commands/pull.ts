@@ -469,7 +469,7 @@ async function pullCommandLocked(ctx: WorkspaceContext, options: PullOptions): P
         }
         if (pullResult.filesNotWritten > 0) {
           logger.plain(`  Not written:     ${pullResult.filesNotWritten}`);
-          incomplete.push(`${pullResult.filesNotWritten} file(s) were not written: a symlink makes them resolve into a dot-named path`);
+          incomplete.push(`${pullResult.filesNotWritten} file(s) were not written because of a symlink (see the warnings above)`);
         }
         if (pullResult.directoriesNotRead > 0) {
           logger.plain(`  Not read:        ${pullResult.directoriesNotRead}`);
