@@ -8,20 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- **Pull no longer records a directory as synced after skipping a symlink in
-  it** (#30). A directory where the content check skipped a file
-  (`symlink_skipped` reasons `local_symlink` and `escapes_part`, or an
-  unreadable subdirectory) used to get a new stored hash whenever it had other
-  changes to pull, claiming it matched Vocareum. Pull now keeps the old hash,
-  drops the stored trust in Vocareum's copy so the next push verifies first,
-  counts the file under `Not written:` (`applied.filesNotWritten`) and exits 6.
-  A skip in a directory with nothing else to pull stays a warning.
+- **Pull no longer records a directory as synced after skipping a path in it**
+  (#30). A directory where the content check skipped a path (`symlink_skipped`
+  reasons `local_symlink` and `escapes_part`, or an unreadable subdirectory)
+  used to get a new stored hash whenever it had other changes to pull, claiming
+  it matched Vocareum. Pull now keeps the old hash (or marks the directory
+  `incomplete-pull` when it had none), drops the stored trust in Vocareum's copy
+  so a push that would replace it verifies first, records a failure and exits 6.
+  This also applies when a `hidden_target` skip shares the directory, which
+  used to leave the stored trust in place. A skip in a directory with nothing
+  else to pull stays a warning (an unreadable subdirectory still exits 6, as
+  before).
 - A broken symlink pointing outside the part is now reported as `escapes_part`
   when pull checks for changes, instead of failing when pull writes the file.
+  The outside-the-part check now answers "not confined" when a link cannot be
+  resolved at all.
 
-### Changed
-- A local symlink to another file in the part is read through and compared. When
-  it matches Vocareum's file, pull no longer skips it or warns.
+### Added
+- `pull --json` `applied.directoriesNotSynced`, and a `Not synced:` summary
+  line: directories pull wrote into but left unsynced because of a skipped
+  path. `applied.filesNotWritten` now also counts Vocareum files skipped for a
+  symlink in such a directory.
 
 ## [1.8.0] — 2026-12-10
 

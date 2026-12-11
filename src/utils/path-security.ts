@@ -39,6 +39,8 @@ export async function deepestExistingRealpath(targetAbs: string): Promise<string
  * its link text (as {@link resolvesToHiddenTarget} does), so a link to a
  * missing file outside the part is not confined: judging only the deepest
  * existing ancestor would have walked up past the link and passed it (#30).
+ * A resolution that fails (an unreachable drive, a permission error on the
+ * way) is not confined: the answer fails closed.
  */
 export async function isPathConfinedToBase(basePath: string, targetPath: string): Promise<boolean> {
   const baseAbs = path.resolve(basePath);
@@ -59,12 +61,12 @@ export async function isPathConfinedToBase(basePath: string, targetPath: string)
   try {
     targetReal = await followDanglingLinks(targetAbs);
   } catch {
-    targetReal = await deepestExistingRealpath(targetAbs);
+    return false;
   }
   return targetReal === baseReal || targetReal.startsWith(baseReal + path.sep);
 }
 
-/** How many dangling links {@link resolvesToHiddenTarget} follows before giving up. */
+/** How many dangling links {@link resolvesToHiddenTarget} and {@link isPathConfinedToBase} follow before giving up. */
 const MAX_LINK_HOPS = 40;
 
 /** The raw target of `p` when it is a symlink, else undefined. */

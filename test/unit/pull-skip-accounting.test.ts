@@ -1,9 +1,10 @@
 /**
  * #30: a directory where the drift check skipped a path (a symlink out of the
- * part, a local symlink whose content differs, a dangling link outside the
- * part) is not proven to match Vocareum. When it also has changes to pull,
- * apply keeps its stored hash, drops its source, records a failure and counts
- * the skip as not written. A skip alone stays a warning.
+ * part, a local file symlink, a dangling link outside the part, an unreadable
+ * subdirectory) is not proven to match Vocareum. When it also has changes to
+ * pull, apply keeps its stored hash (or marks it incomplete-pull when there
+ * was none), drops its source, records a failure and counts it. A skip alone
+ * stays a warning.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'fs';
@@ -36,6 +37,8 @@ import { NonInteractivePrompter } from '../../src/core/services/context';
 import type { PullContext } from '../../src/core/services/context';
 import type { LockedSession } from '../../src/core/session';
 import { isPathConfinedToBase } from '../../src/utils/path-security';
+import { INCOMPLETE_PULL_MARKER } from '../../src/core/local-scan';
+import { serializePullInspection } from '../../src/commands/pull';
 
 let workspaceRoot: string;
 
@@ -168,6 +171,36 @@ describe('isPathConfinedToBase follows dangling links (#30)', () => {
     expect(await isPathConfinedToBase(base, path.join(base, 'startercode/in.txt'))).toBe(true);
     expect(await isPathConfinedToBase(base, path.join(base, 'startercode/new/file.txt'))).toBe(true);
   });
+
+  it('fails closed when a dangling link cannot be resolved (an unreachable target)', async () => {
+    await fs.mkdir(path.join(workspaceRoot, 'asn1/startercode'), { recursive: true });
+    await fs.symlink('/unreachable-vocgit-test/x', path.join(workspaceRoot, 'asn1/startercode/out.txt'));
+    const realRealpath = fs.realpath.bind(fs);
+    const unreachable = new Set(['/unreachable-vocgit-test/x', '/unreachable-vocgit-test', path.parse(workspaceRoot).root]);
+    vi.spyOn(fs, 'realpath').mockImplementation((async (p: string) => {
+      if (unreachable.has(p)) { throw Object.assign(new Error('unreachable'), { code: 'ENOENT' }); }
+      return realRealpath(p);
+    }) as typeof fs.realpath);
+    const base = path.join(workspaceRoot, 'asn1');
+    expect(await isPathConfinedToBase(base, path.join(base, 'startercode/out.txt'))).toBe(false);
+  });
+});
+
+describe('pull --json does not print apply bookkeeping (#30)', () => {
+  it('serializePullInspection drops unsyncedSkips', async () => {
+    await put('asn1/target.txt', 'LOCAL');
+    await put('asn1/startercode/a.py', 'old');
+    await fs.symlink('../target.txt', path.join(workspaceRoot, 'asn1/startercode/linked.txt'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.py': Buffer.from('new'),
+      'startercode/linked.txt': Buffer.from('REMOTE'),
+    });
+    const run = await driftCheck(withHistory(makeConfig(['startercode']), OLD));
+    expect(run.drift[0].partsDrift[0].unsyncedSkips).toHaveLength(1);
+    const doc = serializePullInspection({ orphans: [], stale: [], settingsDrift: [], contentDrift: run.drift }) as
+      { contentDrift: Array<{ partsDrift: Array<Record<string, unknown>> }> };
+    expect(doc.contentDrift[0].partsDrift[0]).not.toHaveProperty('unsyncedSkips');
+  });
 });
 
 describe('pull keeps the hash of a directory with a skipped path (#30)', () => {
@@ -201,7 +234,7 @@ describe('pull keeps the hash of a directory with a skipped path (#30)', () => {
     expect((applied.entry as { content_source?: Record<string, string> } | undefined)?.content_source?.['asn1/startercode']).toBeUndefined();
   });
 
-  it('local_symlink with the same content + another change → no skip, hash stored, success', async () => {
+  it('local_symlink with the same content + another change → still skipped: hash kept, failure (hashes ignore symlinks, #34)', async () => {
     await put('asn1/target.txt', 'SAME');
     await put('asn1/startercode/a.py', 'old');
     await fs.symlink('../target.txt', path.join(workspaceRoot, 'asn1/startercode/linked.txt'));
@@ -211,25 +244,13 @@ describe('pull keeps the hash of a directory with a skipped path (#30)', () => {
     });
     const config = withHistory(makeConfig(['startercode']), OLD);
     const run = await driftCheck(config);
-    expect(skipCodes(run)).toEqual([]);
-    expect(run.drift[0].partsDrift[0].fileDiffs).toEqual([{ filePath: 'startercode/a.py', status: 'modified' }]);
-    expect(Object.keys(run.drift[0].partsDrift[0].remoteFiles)).not.toContain('startercode/linked.txt');
-
+    expect(skipCodes(run)).toEqual([expect.objectContaining({ path: 'startercode/linked.txt', reason: 'local_symlink' })]);
     const applied = await applyDrift(config, run);
-    expect(applied.result.filesNotWritten).toBe(0);
-    expect(applied.entry?.status).toBe('success');
-    expect(applied.entry?.content_state['asn1/startercode']).not.toBe('OLD-SC');
+    expect(applied.result.filesNotWritten).toBe(1);
+    expect(applied.result.directoriesNotSynced).toBe(1);
+    expect(applied.entry?.status).toBe('failed');
+    expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
     expect((await fs.lstat(path.join(workspaceRoot, 'asn1/startercode/linked.txt'))).isSymbolicLink()).toBe(true);
-  });
-
-  it('local_symlink with the same content and nothing else → no drift, no warning', async () => {
-    await put('asn1/target.txt', 'SAME');
-    await fs.mkdir(path.join(workspaceRoot, 'asn1/startercode'), { recursive: true });
-    await fs.symlink('../target.txt', path.join(workspaceRoot, 'asn1/startercode/linked.txt'));
-    mockDownloadContent.mockResolvedValue({ 'startercode/linked.txt': Buffer.from('SAME') });
-    const run = await driftCheck(withHistory(makeConfig(['startercode']), OLD));
-    expect(skipCodes(run)).toEqual([]);
-    expect(run.drift).toEqual([]);
   });
 
   it('a skip alone (nothing else to pull anywhere) → warning only, no drift entry, nothing written', async () => {
@@ -270,7 +291,7 @@ describe('pull keeps the hash of a directory with a skipped path (#30)', () => {
     const config = withHistory(makeConfig(['startercode']), OLD);
     const run = await driftCheck(config);
     expect(skipCodes(run)).toContainEqual(expect.objectContaining({ path: 'startercode/out.txt', reason: 'escapes_part' }));
-    expect(run.drift[0].partsDrift[0].unsyncedSkips).toEqual([{ path: 'startercode/out.txt', reason: 'escapes_part' }]);
+    expect(run.drift[0].partsDrift[0].unsyncedSkips).toEqual([{ path: 'startercode/out.txt', reason: 'escapes_part', remote: true }]);
     const applied = await applyDrift(config, run);
     expect(await read('outside/secret.txt')).toBe('OUT');
     expect(applied.result.filesNotWritten).toBe(1);
@@ -296,7 +317,7 @@ describe('pull keeps the hash of a directory with a skipped path (#30)', () => {
     expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
   });
 
-  it('an escaping subdirectory + another change in the same directory → hash kept, failure', async () => {
+  it('a local-only escaping subdirectory + another change → hash kept, failure; not counted as a file not written', async () => {
     await put('outside/dir/x.txt', 'OUT');
     await put('asn1/startercode/a.py', 'old');
     await fs.symlink('../../outside/dir', path.join(workspaceRoot, 'asn1/startercode/sub'));
@@ -306,8 +327,84 @@ describe('pull keeps the hash of a directory with a skipped path (#30)', () => {
     expect(skipCodes(run)).toEqual([expect.objectContaining({ path: 'startercode/sub', reason: 'escapes_part' })]);
     const applied = await applyDrift(config, run);
     expect(await read('outside/dir/x.txt')).toBe('OUT');
+    expect(applied.result.filesNotWritten).toBe(0);
+    expect(applied.result.directoriesNotSynced).toBe(1);
     expect(applied.entry?.status).toBe('failed');
     expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
+  });
+
+  it('an escaping subdirectory with remote files under it counts each remote file once, not the subdirectory again', async () => {
+    await put('outside/dir/x.txt', 'OUT');
+    await put('asn1/startercode/a.py', 'old');
+    await fs.symlink('../../outside/dir', path.join(workspaceRoot, 'asn1/startercode/sub'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.py': Buffer.from('new'),
+      'startercode/sub/x.txt': Buffer.from('R1'),
+      'startercode/sub/y.txt': Buffer.from('R2'),
+    });
+    const config = withHistory(makeConfig(['startercode']), OLD);
+    const run = await driftCheck(config);
+    expect(run.drift[0].partsDrift[0].unsyncedSkips?.map((u) => u.path).sort())
+      .toEqual(['startercode/sub/x.txt', 'startercode/sub/y.txt']);
+    const applied = await applyDrift(config, run);
+    expect(await read('outside/dir/x.txt')).toBe('OUT');
+    expect(applied.result.filesNotWritten).toBe(2);
+    expect(applied.result.directoriesNotSynced).toBe(1);
+  });
+
+  it('a link into a dot path and a local_symlink in one directory → source dropped, both counted, one failure entry', async () => {
+    await put('asn1/.private/key', 'SECRET');
+    await put('asn1/target.txt', 'LOCAL');
+    await put('asn1/startercode/a.py', 'old');
+    await fs.symlink('../.private', path.join(workspaceRoot, 'asn1/startercode/alias'));
+    await fs.symlink('../target.txt', path.join(workspaceRoot, 'asn1/startercode/linked.txt'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.py': Buffer.from('new'),
+      'startercode/alias/key': Buffer.from('R1'),
+      'startercode/linked.txt': Buffer.from('R2'),
+    });
+    const base = withHistory(makeConfig(['startercode']), OLD);
+    const config = {
+      ...base,
+      publish_history: [{ ...base.publish_history![0], content_source: { 'asn1/startercode': 'push' } }],
+    } as Config;
+    const applied = await applyDrift(config, await driftCheck(config));
+    expect(await read('asn1/.private/key')).toBe('SECRET');
+    expect(await read('asn1/startercode/a.py')).toBe('new');
+    expect(applied.result.filesNotWritten).toBe(2);
+    expect(applied.entry?.status).toBe('failed');
+    expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
+    expect((applied.entry as { content_source?: Record<string, string> } | undefined)?.content_source?.['asn1/startercode']).toBeUndefined();
+    expect(applied.entry?.failed?.filter((f) => f.id === 'asn1/startercode')).toHaveLength(1);
+  });
+
+  it('no stored value for the directory + a skip + another change → marked incomplete-pull, so push refuses it', async () => {
+    await put('asn1/target.txt', 'LOCAL');
+    await put('asn1/startercode/a.py', 'old');
+    await fs.symlink('../target.txt', path.join(workspaceRoot, 'asn1/startercode/linked.txt'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.py': Buffer.from('new'),
+      'startercode/linked.txt': Buffer.from('REMOTE'),
+    });
+    const config = makeConfig(['startercode']);
+    const applied = await applyDrift(config, await driftCheck(config));
+    expect(applied.entry?.status).toBe('failed');
+    expect(applied.entry?.content_state['asn1/startercode']).toBe(INCOMPLETE_PULL_MARKER);
+  });
+
+  it('a directory marked incomplete-pull with a local-only escaping subdirectory stays incomplete (not reported as completed)', async () => {
+    await put('outside/dir/x.txt', 'OUT');
+    await put('asn1/startercode/a.py', 'same');
+    await fs.symlink('../../outside/dir', path.join(workspaceRoot, 'asn1/startercode/sub'));
+    mockDownloadContent.mockResolvedValue({ 'startercode/a.py': Buffer.from('same') });
+    const config = withHistory(makeConfig(['startercode']), { 'asn1/startercode': INCOMPLETE_PULL_MARKER });
+    const run = await driftCheck(config);
+    const part = run.drift[0].partsDrift[0];
+    expect(part.incompleteDirectories ?? []).toEqual([]);
+    expect(part.stillIncompleteDirectories).toEqual(['startercode']);
+    const applied = await applyDrift(config, run);
+    expect(applied.result.contentPulled).toBe(0);
+    expect(applied.entry?.content_state['asn1/startercode']).toBe(INCOMPLETE_PULL_MARKER);
   });
 
   it('once the link is fixed, the next pull stores the hash and succeeds', async () => {
@@ -319,13 +416,16 @@ describe('pull keeps the hash of a directory with a skipped path (#30)', () => {
       'startercode/linked.txt': Buffer.from('REMOTE'),
     });
     const config = withHistory(makeConfig(['startercode']), OLD);
-    await applyDrift(config, await driftCheck(config));
+    const first = await applyDrift(config, await driftCheck(config));
+    // The next pull starts from the history the failed run wrote.
+    const after = { ...config, publish_history: [first.entry] } as unknown as Config;
+    expect(first.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
     // The user replaces the link with a regular file.
     await fs.unlink(path.join(workspaceRoot, 'asn1/startercode/linked.txt'));
     await put('asn1/startercode/linked.txt', 'LOCAL');
-    const run = await driftCheck(config);
+    const run = await driftCheck(after);
     expect(skipCodes(run)).toEqual([]);
-    const applied = await applyDrift(config, run);
+    const applied = await applyDrift(after, run);
     expect(await read('asn1/startercode/linked.txt')).toBe('REMOTE');
     expect(applied.entry?.status).toBe('success');
     expect(applied.entry?.content_state['asn1/startercode']).not.toBe('OLD-SC');

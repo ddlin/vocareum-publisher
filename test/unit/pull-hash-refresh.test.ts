@@ -389,15 +389,16 @@ describe('hash refresh: service', () => {
     expect(inspection.hashRefresh).toEqual([]);
   });
 
-  it('#30: a local symlink in the part with the same content as the remote file is compared, not skipped', async () => {
+  it('#30: a local symlink with the same content is still skipped: hashes ignore symlinks, so no refresh', async () => {
     const { withVenv } = await setupVenv();
     await put('asn1/target.txt', 'T');
     await fs.symlink('../target.txt', abs('asn1/data/linked.txt'));
     mockDownloadContent.mockResolvedValue({ 'data/a.txt': Buffer.from('same'), 'data/linked.txt': Buffer.from('T') });
     const { inspection, events } = await inspect(makeConfig({ state: { [KEY]: withVenv } }));
     expect(inspection.contentDrift).toEqual([]);
-    expect(events.events.filter((e) => e.code === 'symlink_skipped')).toEqual([]);
-    expect(inspection.hashRefresh.map((r) => r.stateKey)).toEqual([KEY]);
+    expect(events.events.filter((e) => e.code === 'symlink_skipped').map((e) => e.data))
+      .toEqual([expect.objectContaining({ path: 'data/linked.txt', reason: 'local_symlink' })]);
+    expect(inspection.hashRefresh).toEqual([]);
   });
 
   it('a dangling local symlink is ignored by the comparison (as before) but blocks the refresh', async () => {

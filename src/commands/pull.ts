@@ -191,6 +191,7 @@ const EMPTY_PULL_RESULT: PullResult = {
   importsFailed: 0,
   hashesRefreshed: 0,
   filesNotWritten: 0,
+  directoriesNotSynced: 0,
 };
 
 /**
@@ -212,7 +213,8 @@ export function serializePullInspection(inspection: PullInspection): unknown {
     contentDrift: inspection.contentDrift.map((assignment) => ({
       ...assignment,
       // directoryReads carries hashes and layouts for apply's source writes only.
-      partsDrift: assignment.partsDrift.map(({ remoteFiles, directoryReads: _reads, ...part }) => ({
+      // unsyncedSkips is apply's bookkeeping; the warnings already name each path.
+      partsDrift: assignment.partsDrift.map(({ remoteFiles, directoryReads: _reads, unsyncedSkips: _skips, ...part }) => ({
         ...part,
         remoteFileCount: Object.keys(remoteFiles).length,
       })),
@@ -470,6 +472,10 @@ async function pullCommandLocked(ctx: WorkspaceContext, options: PullOptions): P
         if (pullResult.filesNotWritten > 0) {
           logger.plain(`  Not written:     ${pullResult.filesNotWritten}`);
           incomplete.push(`${pullResult.filesNotWritten} file(s) were not written because of a symlink (see the warnings above)`);
+        }
+        if (pullResult.directoriesNotSynced > 0) {
+          logger.plain(`  Not synced:      ${pullResult.directoriesNotSynced}`);
+          incomplete.push(`${pullResult.directoriesNotSynced} directory(ies) were not synced because a path in them was skipped (see the warnings above)`);
         }
         if (pullResult.directoriesNotRead > 0) {
           logger.plain(`  Not read:        ${pullResult.directoriesNotRead}`);
