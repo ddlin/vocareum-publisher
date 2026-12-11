@@ -499,7 +499,7 @@ describe('pull layout: drift', () => {
     expect(sources(walkRun.config)[KEY('scripts')]).toBeUndefined();
   });
 
-  it('S27a: source push, one remote file omitted (local symlink target) → hash written, source deleted', async () => {
+  it('S27a (#30): source push, one remote file omitted (local symlink target) → hash kept, source deleted, partial', async () => {
     const tree = eliteTree().file('/resource/scripts/link.sh', 'remote\n').file('/resource/scripts/new.sh', 'new\n');
     const w = await world(tree);
     await w.write('scripts/run.sh', 'echo run\n');
@@ -513,7 +513,11 @@ describe('pull layout: drift', () => {
 
     expect(codes(run.events, 'symlink_skipped')).toEqual([expect.objectContaining({ path: 'scripts/link.sh' })]);
     expect(allDiffs(run)).toEqual(['added scripts/new.sh']);
-    expect(state(run.config)[KEY('scripts')]).toBe(await w.hash('scripts'));
+    // The pull wrote new.sh but not link.sh: scripts is not proven to match,
+    // so the stored hash stays, and the trust is dropped so the next push
+    // verifies first.
+    expect(state(run.config)[KEY('scripts')]).toBe('e'.repeat(64));
+    expect(run.result.filesNotWritten).toBe(1);
     expect(sources(run.config)[KEY('scripts')]).toBeUndefined();
   });
 
