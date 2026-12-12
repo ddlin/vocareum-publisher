@@ -179,3 +179,37 @@ describe('inspectStatus', () => {
     expect(report.last_push?.commit_sha).toBe('abc');
   });
 });
+
+describe('inspectStatus: symlink diagnostics (#34, S13)', () => {
+  it('constraint 16: human status (scanContent false) emits no symlink diagnostics', async () => {
+    const scan = vi.spyOn(localScan, 'scanLocalContent');
+    const sink = new CollectingEventSink();
+    const ctx = {
+      persistedConfig: makeFixtureConfig(), effectiveConfig: makeFixtureConfig(),
+      configPath: FIXTURE_CONFIG, workspaceRoot: FIXTURE_ROOT, events: sink,
+      runtime: { authMode: 'token', credentialsConfigured: true, ci: false },
+    } as unknown as StatusContext;
+    await inspectStatus(ctx, {});
+    expect(scan).not.toHaveBeenCalled();
+    expect(sink.drain()).toEqual([]);
+    scan.mockRestore();
+  });
+
+  it('scanContent: each scan diagnostic is emitted with its code, level and data', async () => {
+    const diag = { code: 'symlink_followed' as const, level: 'warn' as const, message: 'm', data: { path: 'p' } };
+    const scan = vi.spyOn(localScan, 'scanLocalContent').mockResolvedValue({
+      assignments: [], diagnostics: [diag],
+      summary: { synced: 0, needs_publish: 0, unknown: 0, pending_create: 0, unlinked: 0, error: 0 },
+    });
+    const sink = new CollectingEventSink();
+    const ctx = {
+      persistedConfig: makeFixtureConfig(), effectiveConfig: makeFixtureConfig(),
+      configPath: FIXTURE_CONFIG, workspaceRoot: FIXTURE_ROOT, events: sink,
+      runtime: { authMode: 'token', credentialsConfigured: true, ci: false },
+    } as unknown as StatusContext;
+    await inspectStatus(ctx, { scanContent: true });
+    expect(scan).toHaveBeenCalledWith(expect.anything(), FIXTURE_ROOT, FIXTURE_CONFIG);
+    expect(sink.drain()).toEqual([{ level: 'warn', code: 'symlink_followed', message: 'm', data: { path: 'p' } }]);
+    scan.mockRestore();
+  });
+});

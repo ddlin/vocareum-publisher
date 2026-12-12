@@ -29,6 +29,7 @@ import {
   type PublishHistory,
 } from '../types/config';
 import type { BlockedDirectory } from '../types/state';
+import { symlinkBlockedMessage, followedLinkMessage, followedLinkKey } from './symlink-diagnostics';
 
 /**
  * Local content-sync status.
@@ -62,8 +63,21 @@ export interface AssignmentScan {
   parts: PartScan[];
 }
 
+/**
+ * A diagnostic the scan found: the same codes, wording and data as push emits
+ * for the same link, so `status --json` and `push` tell one story.
+ */
+export interface ScanDiagnostic {
+  code: 'symlink_followed' | 'directory_blocked';
+  level: 'warn' | 'error';
+  message: string;
+  data: Record<string, unknown>;
+}
+
 export interface LocalScanResult {
   assignments: AssignmentScan[];
+  /** Followed links (`symlink_followed`) and refused directories (`directory_blocked`), one per directory and link path. */
+  diagnostics: ScanDiagnostic[];
   summary: {
     synced: number;
     needs_publish: number;
@@ -347,14 +361,21 @@ export async function detectChangedDirectories(
  * - `pending_create`: assignment has no assignment_id (push would create it)
  * - `needs_publish` / `synced`: hash comparison against the latest history entry
  */
-export async function scanLocalContent(config: Config, baseDir: string = '.'): Promise<LocalScanResult> {
+export async function scanLocalContent(
+  config: Config,
+  baseDir: string = '.',
+  configPath?: string,
+): Promise<LocalScanResult> {
   const lastHistory = latestHistoryEntry(config);
   const excludePatterns = publishExcludePatterns(config);
 
   const assignments: AssignmentScan[] = [];
+  const diagnostics: ScanDiagnostic[] = [];
 
   for (const assignment of config.assignments) {
-    assignments.push(await scanAssignment(config, assignment, lastHistory, excludePatterns, baseDir));
+    assignments.push(
+      await scanAssignment(config, assignment, lastHistory, excludePatterns, baseDir, configPath, diagnostics)
+    );
   }
 
   const summary = { synced: 0, needs_publish: 0, unknown: 0, pending_create: 0, unlinked: 0, error: 0 };
@@ -362,7 +383,7 @@ export async function scanLocalContent(config: Config, baseDir: string = '.'): P
     summary[a.status] += 1;
   }
 
-  return { assignments, summary };
+  return { assignments, summary, diagnostics };
 }
 
 /**
@@ -421,7 +442,9 @@ async function scanAssignment(
   assignment: Assignment,
   lastHistory: PublishHistory | undefined,
   excludePatterns: string[],
-  baseDir: string
+  baseDir: string,
+  configPath: string | undefined,
+  diagnostics: ScanDiagnostic[],
 ): Promise<AssignmentScan> {
   const parts: PartScan[] = [];
   const hasHistory = lastHistory?.content_state !== undefined;
@@ -429,7 +452,13 @@ async function scanAssignment(
   // Confinement is checked even when there is no history (and even with zero
   // parts): the extension walks assignment paths for display, so escaping
   // paths must surface as errors regardless of scan depth.
-  const assignmentConfined = await isConfinedToWorkspace(baseDir, assignment.path);
+  // Lexical only, as in push planning: a path that resolves out through a link
+  // is judged per directory by the walk (spec R1), not as a whole.
+  // With no parts there is no directory to judge, so the realpath check stays
+  // for the assignment path alone.
+  const assignmentConfined = assignment.parts.length === 0
+    ? await isConfinedToWorkspace(baseDir, assignment.path)
+    : isLexicallyInside(baseDir, path.resolve(baseDir, assignment.path));
   if (!assignmentConfined) {
     return {
       path: assignment.path,
@@ -443,29 +472,23 @@ async function scanAssignment(
   for (const part of assignment.parts) {
     const directories = directoriesForPart(config, part);
 
-    if (!await isConfinedToWorkspace(baseDir, path.join(assignment.path, part.path))) {
+    if (!isLexicallyInside(baseDir, path.resolve(baseDir, path.join(assignment.path, part.path)))) {
       parts.push(errorPart(part, directories));
-      continue;
-    }
-
-    if (!hasHistory) {
-      parts.push({
-        path: part.path,
-        part_id: part.part_id,
-        status: 'unknown',
-        directories: directories.map((directory) => ({ directory, status: 'unknown' as const })),
-      });
       continue;
     }
 
     const directoryScans: DirectoryScan[] = [];
     for (const directory of directories) {
       directoryScans.push(
-        await scanDirectory(assignment.path, part.path, directory, lastHistory, excludePatterns, baseDir)
+        await scanDirectory(
+          assignment, part, directory, hasHistory ? lastHistory : undefined, excludePatterns, baseDir,
+          configPath, diagnostics,
+        )
       );
     }
 
     const partStatus: PartLevelStatus = directoryScans.some((d) => d.status === 'error') ? 'error'
+      : !hasHistory ? 'unknown'
       : directoryScans.some((d) => d.status === 'needs_publish') ? 'needs_publish'
       : 'synced';
 
@@ -510,39 +533,62 @@ async function scanAssignment(
  * EACCES), hence the explicit stat here.
  */
 async function scanDirectory(
-  assignmentPath: string,
-  partPath: string,
+  assignment: Assignment,
+  part: Part,
   directory: DirectoryType,
   lastHistory: PublishHistory | undefined,
   excludePatterns: string[],
-  baseDir: string
+  baseDir: string,
+  configPath: string | undefined,
+  diagnostics: ScanDiagnostic[],
 ): Promise<DirectoryScan> {
-  const relPath = path.join(assignmentPath, partPath, directory);
+  const relPath = path.join(assignment.path, part.path, directory);
   const absPath = path.resolve(baseDir, relPath);
-
-  // The directory name is enum-constrained, but the directory itself can be a
-  // symlink pointing out of the workspace — re-check confinement at this level.
-  if (!await isConfinedToWorkspace(baseDir, relPath)) {
-    return { directory, status: 'error' };
-  }
 
   try {
     await fs.stat(absPath);
   } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    // A dangling or looping link is the walk's to judge (a `symlink` refusal).
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ELOOP') {
       return { directory, status: 'error' };
     }
     // ENOENT: fall through — hashes as 'empty', same as the push pipeline.
   }
 
   try {
-    const { changedDirs, blockedDirs } = await detectChangedDirectories(
-      assignmentPath, partPath, [directory], lastHistory, false, excludePatterns, baseDir
+    // The walk judges the directory itself (spec R1): one that resolves out of
+    // the workspace, itself or under a linked part path, is refused alone.
+    const { changedDirs, blockedDirs, followed } = await detectChangedDirectories(
+      assignment.path, part.path, [directory], lastHistory, false, excludePatterns, baseDir,
+      undefined, undefined, configPath,
     );
-    // A directory an incomplete pull left behind is neither synced nor
-    // publishable — push refuses it. 'error' is never masked by roll-up.
+    const partPath = part.path.replace(/\\/g, '/');
+    for (const link of followed[directory] ?? []) {
+      diagnostics.push({
+        code: 'symlink_followed',
+        level: 'warn',
+        message: followedLinkMessage(followedLinkKey(relPath, link.path), link.target),
+        data: { assignment: assignment.name, part: partPath, directory, path: link.path, target: link.target },
+      });
+    }
+    // A directory an incomplete pull left behind, or a refused link, is
+    // neither synced nor publishable — push refuses it. 'error' is never
+    // masked by roll-up.
+    for (const block of blockedDirs) {
+      if (block.reason !== 'symlink') { continue; }
+      diagnostics.push({
+        code: 'directory_blocked',
+        level: 'error',
+        message: symlinkBlockedMessage(relPath, block.detail),
+        data: { part_id: part.part_id, directory: block.dir, reason: 'symlink', detail: block.detail ?? '' },
+      });
+    }
     if (blockedDirs.length > 0) {
       return { directory, status: 'error' };
+    }
+    if (lastHistory?.content_state === undefined) {
+      return { directory, status: 'unknown' };
     }
     return { directory, status: changedDirs.length > 0 ? 'needs_publish' : 'synced' };
   } catch {
