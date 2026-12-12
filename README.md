@@ -445,7 +445,8 @@ Push refuses the whole directory (`directory_blocked`, reason `symlink`; the run
 |------|------------|-----|
 | `outside` | The link, or a link it chains through, ends outside the workspace | Point it inside the workspace at a non-dot path, or replace it with a copy |
 | `dot-target` | The link ends at a dot-named path (`.env`, `.git`) | Point it at a non-dot path, or replace it with a copy |
-| `config-file` | The link ends at `vocareum.yaml`, or `vocareum.yaml` lies in the tree being uploaded (in a linked folder, or in a synced directory that is itself a link) | Same |
+| `config-file` | The link ends at `vocareum.yaml`, or `vocareum.yaml` lies in what a link brings in (a linked folder, or a synced directory that is itself a link) | Same |
+| `config-in-directory` | `vocareum.yaml` itself (no link involved) lies inside the synced directory | Move the config file out of the synced directory, or point `--config` at a config elsewhere |
 | `dot-key` | A dot-named path comes in through a link: the link itself is dot-named, or a linked directory holds a dot-named file or folder (`data/.ipynb_checkpoints/x`) | Add an `exclude_patterns` entry for the link path (`data/.ipynb_checkpoints/**`), or remove the dot path from the linked folder. On macOS, `**/.DS_Store` covers Finder's files |
 | `broken` | The link points at nothing | Fix or remove it |
 | `loop` | The link loops, or points at a directory that holds the one being walked (`up -> .`, a cycle through sibling folders) | Fix or remove it |

@@ -37,10 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`too-large`) applies to it.
 - **Push refuses a directory when a link cannot be followed safely**:
   `directory_blocked`, reason `symlink`, with the case and link path in `detail`
-  (outside the workspace, dot-named target, the config file, a dot-named path
-  brought in through a link, broken, loop, not a file or directory, a synced
-  directory linked to a file, or more than 20,000 files, 20,000 directories
-  or 2 GiB through links).
+  (outside the workspace, dot-named target, the config file through a link or
+  inside the synced directory, a dot-named path brought in through a link,
+  broken, loop, not a file or directory, a synced directory linked to a file,
+  or more than 20,000 files, 20,000 directories or 2 GiB through links).
   Nothing in that directory is uploaded. `status --json` reports the same
   refusals and marks the directory `error`.
 - **Files changed after the plan was shown are refused.** Push walks each

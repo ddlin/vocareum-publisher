@@ -19,6 +19,10 @@ const SYMLINK_REFUSALS: Record<SymlinkRefusalCase, { what: string; fix: string }
     what: 'points at the workspace config file',
     fix: 'point the link inside the repository at a non-dot path, or replace it with a copy',
   },
+  'config-in-directory': {
+    what: 'is the workspace config file, inside this synced directory, which push never uploads',
+    fix: 'move the config file out of this synced directory, or point --config at a config elsewhere',
+  },
   'dot-key': {
     what: 'is a dot-named path brought in by a link, which push never uploads (it may hold secrets)',
     fix: 'exclude the path with an exclude pattern on the link path, or remove it from the linked folder',

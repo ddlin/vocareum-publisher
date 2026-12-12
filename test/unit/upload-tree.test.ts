@@ -135,6 +135,13 @@ describe('listUploadTree / readUploadTree', () => {
     expect(listing.refusal).toEqual({ case: 'config-file', path: 'conf/vocareum.yaml' });
   });
 
+  it('#11: a plain config file in a synced directory (no link) is config-in-directory', async () => {
+    await put(`${SC}/vocareum.yaml`, 'vocareum: {}');
+    await put(`${SC}/main.py`);
+    const listing = await listUploadTree(abs(SC), [], { workspaceRoot: abs(SC), configPath: abs(`${SC}/vocareum.yaml`) });
+    expect(listing.refusal).toEqual({ case: 'config-in-directory', path: 'vocareum.yaml' });
+  });
+
   it('S5: broken, self, ., workspace root, three-folder cycle', { timeout: 5000 }, async () => {
     await put(`${SC}/main.py`);
     const run = async (): Promise<Awaited<ReturnType<typeof listUploadTree>>> => listUploadTree(abs(SC), [], follow);

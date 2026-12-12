@@ -711,6 +711,7 @@ describe('blockedDirectoryMessage for symlink refusals', () => {
     loop: 'fix or remove the link',
     'not-a-file': 'fix or remove the link',
     'not-a-directory': 'fix or remove the link',
+    'config-in-directory': 'move the config file out of this synced directory, or point --config at a config elsewhere',
     'too-large': 'the links reach more than 20,000 files, more than 20,000 directories, or 2 GiB; exclude part of the linked tree',
   };
   for (const [refusalCase, fix] of Object.entries(fixes)) {
@@ -725,6 +726,16 @@ describe('blockedDirectoryMessage for symlink refusals', () => {
       expect(message).toContain(fix);
     });
   }
+
+  it('config-in-directory: the message does not mention a link', () => {
+    const message = blockedDirectoryMessage(
+      { path: 'lab1', name: 'Lab One' },
+      { part: { path: 'part1' } as Part },
+      { dir: 'startercode', reason: 'symlink', detail: 'config-in-directory: vocareum.yaml' },
+    );
+    expect(message).toContain('`vocareum.yaml` is the workspace config file, inside this synced directory');
+    expect(message).not.toMatch(/link/i);
+  });
 });
 
 // ── push execution: re-walk after the prompt, upload the walked map (spec G5, R4; Task 4) ──

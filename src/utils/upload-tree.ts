@@ -17,7 +17,7 @@ import { deepestExistingRealpath } from './path-security';
 
 /** Why a directory was refused because of a link (spec R3). */
 export type SymlinkRefusalCase = 'broken' | 'loop' | 'outside' | 'dot-target' | 'config-file'
-  | 'not-a-file' | 'dot-key' | 'not-a-directory' | 'too-large';
+  | 'config-in-directory' | 'not-a-file' | 'dot-key' | 'not-a-directory' | 'too-large';
 
 /** How links are judged for one walk. */
 export interface FollowOptions {
@@ -213,7 +213,11 @@ export async function listUploadTree(
         // refused wherever the walk meets it, through a directory link or
         // under a synced directory that is itself a link. No push ever meant
         // to upload it, so R6 loses nothing.
-        if (entryAbs === env.configReal) { throw new SymlinkRefusedError({ case: 'config-file', path: key }); }
+        // A plain config file met with no link involved is named as such
+        // (`config-in-directory`), so its message does not talk of a link.
+        if (entryAbs === env.configReal) {
+          throw new SymlinkRefusedError({ case: outermostLink === undefined ? 'config-in-directory' : 'config-file', path: key });
+        }
         if (outermostLink !== undefined) {
           // Spec R2: a dot-named key a link brings in refuses the directory.
           if (hasDotSegment(key)) { throw new SymlinkRefusedError({ case: 'dot-key', path: key }); }
