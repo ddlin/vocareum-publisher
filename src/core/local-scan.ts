@@ -15,7 +15,7 @@
 
 import * as path from 'path';
 import { promises as fs } from 'fs';
-import { calculateDirectoryHash } from '../utils/files';
+import { hashUploadTree, type FollowedLink, type FollowOptions, type SymlinkRefusal } from '../utils/upload-tree';
 import type { PullZipSettings } from '../utils/zip-switches';
 import { isPathConfinedToBase } from '../utils/path-security';
 import {
@@ -192,11 +192,6 @@ export function excludePatternWarningMessage(w: ExcludePatternWarning): string {
 }
 
 /**
- * Result of change detection: the list of changed directories plus the
- * per-directory hash computed during the scan. planPush reads these hashes
- * directly instead of recomputing them (see reconciler.ts — Stage 1a Fix 3).
- */
-/**
  * Stored in `content_state` (in place of a hash) for a directory that a pull
  * could not download completely. Push uploads a changed directory with
  * `reset: 1`, which clears it on Vocareum first, so uploading such a directory
@@ -218,14 +213,35 @@ export const INCOMPLETE_PULL_MARKER = 'incomplete-pull';
  */
 export const PUSH_INCOMPLETE_MARKER = 'push-incomplete';
 
+/**
+ * Result of change detection: the list of changed directories plus the
+ * per-directory hash computed during the scan. planPush reads these hashes
+ * directly instead of recomputing them (see reconciler.ts — Stage 1a Fix 3).
+ */
 export interface ChangedDirectoriesResult {
   changedDirs: DirectoryType[];
-  /** Hash computed for every directory in the input set (changed or not). */
+  /** Hash computed for every directory in the input set (changed or not),
+   *  except blocked ones. */
   hashes: Record<string, string>;
   /** Directories push must not upload: first those whose last pull was
    *  incomplete (INCOMPLETE_PULL_MARKER, reason `incomplete-pull`), then the
-   *  caller's refusals. Never in `changedDirs`, never in `hashes`. */
+   *  caller's refusals, then those whose walk refused a link (reason
+   *  `symlink`). Never in `changedDirs`, never in `hashes`. */
   blockedDirs: BlockedDirectory[];
+  /** The links each hashed directory follows (spec R5), changed or not; only
+   *  directories with at least one. */
+  followed: Partial<Record<DirectoryType, FollowedLink[]>>;
+}
+
+/** A directory's hash with the links its walk followed. */
+export interface WalkedHash {
+  hash: string;
+  followed: FollowedLink[];
+}
+
+/** The `symlink` block for a walk's refusal: `detail` is `"<case>: <path>"`. */
+export function symlinkBlock(dir: DirectoryType, refusal: SymlinkRefusal): BlockedDirectory {
+  return { dir, reason: 'symlink', detail: `${refusal.case}: ${refusal.path}` };
 }
 
 /**
@@ -235,10 +251,17 @@ export interface ChangedDirectoriesResult {
  * the publisher records in content_state. The newest history entry is used
  * even when failed: its content_state is what a retrying push compares to.
  *
+ * Every uploadable directory is walked, under forceAll too, so a refused link
+ * is reported even when the directory's hash did not move (spec R4): a refused
+ * link adds nothing to the hash, which would otherwise hide it.
+ *
  * Returns both the changed directory list and the per-directory hashes computed
  * during the scan so callers can carry the hashes forward without recomputing.
  *
  * @param baseDir - Directory assignment paths are relative to (defaults to cwd)
+ * @param knownHashes - Walks the layout gate already took, reused as they are
+ * @param configPath - Absolute config path, so a link to it is refused
+ *   (`config-file`); defaults to `<baseDir>/vocareum.yaml`
  */
 export async function detectChangedDirectories(
   assignmentPath: string,
@@ -249,13 +272,17 @@ export async function detectChangedDirectories(
   excludePatterns: string[] = [],
   baseDir: string = '.',
   refused: ReadonlyMap<DirectoryType, BlockedDirectory> = new Map(),
-  knownHashes: ReadonlyMap<DirectoryType, string> = new Map(),
+  knownHashes: ReadonlyMap<DirectoryType, WalkedHash> = new Map(),
+  configPath?: string,
 ): Promise<ChangedDirectoriesResult> {
-  // Confinement comes first — including under forceAll, whose returned list
-  // the publisher will read and upload.
+  // Confinement of the part path comes first — including under forceAll,
+  // whose returned list the publisher will read and upload. Each synced
+  // directory is then judged by its walk (spec R1): one that is a link out of
+  // the workspace refuses only itself.
   await assertConfinedToWorkspace(baseDir, path.join(assignmentPath, partPath));
 
   const hashes: Record<string, string> = {};
+  const followed: Partial<Record<DirectoryType, FollowedLink[]>> = {};
   // Checked before forceAll: --force-all re-uploads everything, which is
   // exactly the reset:1 upload that would delete the files the pull missed.
   // Refusals (push's layout check) leave before forceAll too, for the same
@@ -268,52 +295,47 @@ export async function detectChangedDirectories(
     ...directories.filter((dir) => !incomplete.includes(dir) && refused.has(dir))
       .map((dir) => refused.get(dir) as BlockedDirectory),
   ];
-  const uploadable = directories.filter(dir => !blockedDirs.some((b) => b.dir === dir));
-  // A hash the layout gate already took is reused, never retaken: the gate
-  // decided whether to verify from those bytes, so a file saved in between
-  // must not turn a skipped verification into an upload.
-  const hashOf = async (dir: DirectoryType, key: string): Promise<string> => {
-    const known = knownHashes.get(dir);
-    if (known !== undefined) { return known; }
-    await assertConfinedToWorkspace(baseDir, key);
-    // Same exclude patterns as the publisher, so the hashes compare.
-    return calculateDirectoryHash(path.resolve(baseDir, key), excludePatterns, { workspaceRoot: baseDir, assignmentPath });
+  const candidates = directories.filter(dir => !blockedDirs.some((b) => b.dir === dir));
+  const workspaceRoot = path.resolve(baseDir);
+  const follow: FollowOptions = {
+    workspaceRoot,
+    assignmentPath,
+    ...(configPath !== undefined ? { configPath } : {}),
   };
 
-  if (forceAll) {
-    // Under forceAll every directory is considered changed.  Still compute
-    // hashes so planPush can carry them forward without a second traversal.
-    for (const dir of uploadable) {
+  // A walk the layout gate already took is reused, never retaken: the gate
+  // decided whether to verify from those bytes, so a file saved in between
+  // must not turn a skipped verification into an upload.
+  const uploadable: DirectoryType[] = [];
+  for (const dir of candidates) {
+    let walked = knownHashes.get(dir);
+    if (walked === undefined) {
+      // Same exclude patterns as the publisher, so the hashes compare.
       const key = path.join(assignmentPath, partPath, dir);
-      hashes[dir] = await hashOf(dir, key);
+      const result = await hashUploadTree(path.resolve(workspaceRoot, key), excludePatterns, follow);
+      if (result.refusal !== undefined) {
+        blockedDirs.push(symlinkBlock(dir, result.refusal));
+        continue;
+      }
+      walked = { hash: result.hash, followed: result.followed };
     }
-    return { changedDirs: uploadable, hashes, blockedDirs };
+    hashes[dir] = walked.hash;
+    if (walked.followed.length > 0) { followed[dir] = walked.followed; }
+    uploadable.push(dir);
   }
 
-  if (!lastPublishHistory?.content_state) {
-    // No history: all directories are considered changed (none can be
-    // blocked, as both kinds of block are read from history).
-    for (const dir of uploadable) {
-      const key = path.join(assignmentPath, partPath, dir);
-      hashes[dir] = await hashOf(dir, key);
-    }
-    return { changedDirs: uploadable, hashes, blockedDirs };
+  // Under forceAll every directory is considered changed. With no history
+  // all are too (none can be blocked by history, as both kinds of block are
+  // read from it).
+  if (forceAll || !lastPublishHistory?.content_state) {
+    return { changedDirs: uploadable, hashes, blockedDirs, followed };
   }
 
-  const changedDirs: DirectoryType[] = [];
-
-  for (const dir of uploadable) {
-    const key = path.join(assignmentPath, partPath, dir);
-    const currentHash = await hashOf(dir, key);
-    hashes[dir] = currentHash;
-    const previousHash = lastPublishHistory.content_state[key];
-
-    if (currentHash !== previousHash) {
-      changedDirs.push(dir);
-    }
-  }
-
-  return { changedDirs, hashes, blockedDirs };
+  const state = lastPublishHistory.content_state;
+  const changedDirs = uploadable.filter(
+    (dir) => hashes[dir] !== state[path.join(assignmentPath, partPath, dir)],
+  );
+  return { changedDirs, hashes, blockedDirs, followed };
 }
 
 /**

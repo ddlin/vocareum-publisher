@@ -47,6 +47,12 @@ vi.mock('../../src/utils/files', async () => {
   };
 });
 
+// Planning hashes through the walker; route it to the same controllable mock.
+vi.mock('../../src/utils/upload-tree', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../src/utils/upload-tree')>(),
+  hashUploadTree: async (...args: unknown[]) => ({ hash: await calculateDirectoryHashMock(...args) as string, followed: [] }),
+}));
+
 describe('reconcile options behavior', () => {
   const client = {} as VocareumClient;
 

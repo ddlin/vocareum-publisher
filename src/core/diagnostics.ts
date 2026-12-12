@@ -37,6 +37,8 @@ export const DIAGNOSTIC_SEVERITY = {
   part_settings_rejected: 'error',
   unknown_settings: 'warn',
   symlink_skipped: 'warn',
+  // Push uploads a copy of a link's target; Vocareum never receives the link.
+  symlink_followed: 'warn',
   insecure_base_url: 'warn',
   auto_commit_failed: 'warn',
   rubric_read_failed: 'error',
@@ -61,6 +63,7 @@ export const DIAGNOSTIC_CODES = [
   'part_settings_rejected',
   'unknown_settings',
   'symlink_skipped',
+  'symlink_followed',
   'insecure_base_url',
   'auto_commit_failed',
   'rubric_read_failed',
@@ -121,7 +124,7 @@ export const ZIP_NOT_USED_REASONS = [
 export type ZipNotUsedReason = typeof ZIP_NOT_USED_REASONS[number];
 
 /** Why push refused a directory. */
-export const DIRECTORY_BLOCKED_REASONS = ['incomplete-pull', 'container-asnlib', 'layout-unverified', 'hidden-files', 'hidden-check-incomplete', 'changed-since-plan'] as const;
+export const DIRECTORY_BLOCKED_REASONS = ['incomplete-pull', 'container-asnlib', 'layout-unverified', 'hidden-files', 'hidden-check-incomplete', 'changed-since-plan', 'symlink'] as const;
 
 export type DirectoryBlockedReason = typeof DIRECTORY_BLOCKED_REASONS[number];
 

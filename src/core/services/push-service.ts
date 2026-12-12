@@ -568,6 +568,7 @@ export async function planPush(
     forceAll: req.forceAll,
     onMissingId: req.onMissingId,
     workspaceRoot,
+    configPath: path.resolve(workspaceRoot, configPath),
     events,
     planRubrics: true,
     // Unfiltered: a created assignment's evidence is the first configured part
@@ -749,8 +750,8 @@ export async function planPush(
       // patterns the uploader will use, so plan-hash == post-upload hash.
       // When the reconciler already computed the hash during change detection
       // (partAction.dirHashes), reuse it directly to avoid a second filesystem
-      // traversal. For create actions (no reconciler hash) the hash is computed
-      // here for the first time.
+      // traversal. The reconciler hashes create actions too (#34); the fallback
+      // below covers an action that arrives without one.
       const contentHashes: Record<string, string> = {};
       for (const dir of partAction.changedDirectories ?? []) {
         const dirKey = path.join(action.assignment.path, partAction.part.path, dir);

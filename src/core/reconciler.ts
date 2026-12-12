@@ -8,7 +8,8 @@ import * as path from 'path';
 import type { Config, PublishHistory, Part, Assignment, DirectoryType } from '../types/config';
 import { normalizeSubmissionFilters } from '../types/config';
 import {
-  assertConfinedToWorkspace, detectChangedDirectories, directoriesForPart, publishExcludePatterns, INCOMPLETE_PULL_MARKER,
+  assertConfinedToWorkspace, detectChangedDirectories, directoriesForPart, publishExcludePatterns, symlinkBlock,
+  INCOMPLETE_PULL_MARKER, type WalkedHash,
 } from './local-scan';
 import type { VocareumAssignmentResponse, VocareumPartResponse, RubricSyncPlan, RemoteRubric } from '../types/api';
 import type {
@@ -28,7 +29,7 @@ import { isContentHash, isTrusted, sourceOf } from './provenance';
 import type { RemoteRead, RemoteReadArgs, VerifyDirectoryArgs, VerifyOutcome } from './layout-verification';
 import { guardDirectoryForHidden } from './hidden-guard';
 import { newZipPartState, type ZipPartState } from '../api/zip-directory';
-import { calculateDirectoryHash } from '../utils/files';
+import { hashUploadTree, type FollowedLink, type FollowOptions } from '../utils/upload-tree';
 import { getCourse } from '../api/courses';
 import { listAssignments, getAssignment } from '../api/assignments';
 import { listParts, getPart } from '../api/parts';
@@ -288,7 +289,10 @@ async function guardAsnlib(
  * fails the run, and a no-op push must stay a success. Verifications of one
  * part run one at a time over one zip state, so a quarantine governs the rest.
  *
- * @returns the refused directories, each a `layout-unverified` block
+ * A directory whose walk refuses a link is refused `symlink` and not
+ * verified: nothing in it may upload, whatever Vocareum holds.
+ *
+ * @returns the refused directories, each a `layout-unverified` or `symlink` block
  */
 async function gateUntrustedDirectories(args: {
   check: LayoutCheck;
@@ -300,12 +304,14 @@ async function gateUntrustedDirectories(args: {
   forceAll: boolean;
   excludePatterns: string[];
   baseDir: string;
+  /** Absolute config path, for the walk's `config-file` rule. */
+  configPath?: string;
   assignmentId: string;
   partId: string;
   /** True when the asnlib guard refuses `asnlib`: its refusal wins, so it is not verified. */
   asnlibRefused: () => Promise<boolean>;
-  /** Filled with every local hash the gate takes, for change detection to reuse. */
-  localHashes: Map<DirectoryType, string>;
+  /** Filled with every local walk the gate takes, for change detection to reuse. */
+  localHashes: Map<DirectoryType, WalkedHash>;
   /** The part's one zip state, shared with the hidden-files guard's reads. */
   zipState: ZipPartState;
   /** Filled with the remote paths of each directory that verified, so the guard does not read it again (H8). */
@@ -317,6 +323,15 @@ async function gateUntrustedDirectories(args: {
   };
   const state = args.history?.content_state;
   if (state === undefined) { return refused; }
+  // The part path is confined here as change detection confines it; each
+  // synced directory is then judged by its own walk (spec R1).
+  await assertConfinedToWorkspace(args.baseDir, path.join(args.assignmentPath, args.partPath));
+  const workspaceRoot = path.resolve(args.baseDir);
+  const follow: FollowOptions = {
+    workspaceRoot,
+    assignmentPath: args.assignmentPath,
+    ...(args.configPath !== undefined ? { configPath: args.configPath } : {}),
+  };
   const zipState = args.zipState;
   for (const dir of args.dirs) {
     const key = path.join(args.assignmentPath, args.partPath, dir);
@@ -324,11 +339,13 @@ async function gateUntrustedDirectories(args: {
     const value = Object.hasOwn(state, key) ? state[key] : undefined;
     if (value === undefined || value === INCOMPLETE_PULL_MARKER) { continue; }
     if (isTrusted(value, sourceOf(args.history?.content_source, key), args.layout)) { continue; }
-    await assertConfinedToWorkspace(args.baseDir, key);
-    const local = await calculateDirectoryHash(
-      path.resolve(args.baseDir, key), args.excludePatterns, { workspaceRoot: args.baseDir, assignmentPath: args.assignmentPath },
-    );
-    args.localHashes.set(dir, local);
+    const walked = await hashUploadTree(path.resolve(workspaceRoot, key), args.excludePatterns, follow);
+    if (walked.refusal !== undefined) {
+      refused.set(dir, symlinkBlock(dir, walked.refusal));
+      continue;
+    }
+    const local = walked.hash;
+    args.localHashes.set(dir, { hash: local, followed: walked.followed });
     if (!args.forceAll && local === value) { continue; }
     if (dir === 'asnlib' && await args.asnlibRefused()) { continue; }
     if (args.layout.source === 'unproven') {
@@ -448,6 +465,22 @@ async function guardHiddenFiles(args: {
 }
 
 /**
+ * The followed links of the directories a part action plans to upload (spec
+ * R5: push reports links only for those), or undefined when there are none.
+ */
+function followedFor(
+  dirs: DirectoryType[],
+  followed: Partial<Record<DirectoryType, FollowedLink[]>>,
+): Partial<Record<DirectoryType, FollowedLink[]>> | undefined {
+  const out: Partial<Record<DirectoryType, FollowedLink[]>> = {};
+  for (const dir of dirs) {
+    const links = followed[dir];
+    if (links !== undefined && links.length > 0) { out[dir] = links; }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
  * Generate reconciliation plan by comparing local config with Vocareum state
  *
  * @param config - Local configuration
@@ -463,6 +496,9 @@ export async function reconcile(
     forceAll?: boolean;
     onMissingId?: 'skip' | 'abort';
     workspaceRoot?: string;
+    /** Absolute config path: a link to it refuses its directory (`config-file`).
+     *  Defaults to `<workspaceRoot>/vocareum.yaml`. */
+    configPath?: string;
     events?: EventSink;
     /**
      * Fetch and diff each part's rubrics against config. Only `push` needs this
@@ -736,7 +772,7 @@ export async function reconcile(
           // above when it was blank.
           let layout: PartLayout | undefined;
           let refused = new Map<DirectoryType, BlockedDirectory>();
-          const gateHashes = new Map<DirectoryType, string>();
+          const gateHashes = new Map<DirectoryType, WalkedHash>();
           // One zip state per part, shared by the gate and the guard (their
           // reads run one at a time, so a quarantine governs the rest).
           const zipState = newZipPartState();
@@ -759,6 +795,7 @@ export async function reconcile(
               forceAll: options.forceAll === true,
               excludePatterns,
               baseDir,
+              ...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
               assignmentId: remoteAssignmentId,
               partId: uploadPartId,
               asnlibRefused: async () => guard !== undefined &&
@@ -779,6 +816,7 @@ export async function reconcile(
             baseDir,
             refused,
             gateHashes,
+            options.configPath,
           );
           // A refused directory has no hash here: nothing may read it as uploadable.
           const dirHashes = detected.hashes;
@@ -821,6 +859,7 @@ export async function reconcile(
             delete dirHashes.asnlib;
           }
 
+          const followedLinks = followedFor(changedDirs, detected.followed);
           const rubricsChanged = rubricPlan !== undefined;
 
           // A blocked directory alone still promotes the part: push must report
@@ -873,6 +912,7 @@ export async function reconcile(
               remoteRubrics,
               rubricReadFailed,
               blockedDirectories: blockedDirs.length > 0 ? blockedDirs : undefined,
+              ...(followedLinks !== undefined ? { followedLinks } : {}),
               ...(asnlibRefusalMessage !== undefined ? { asnlibRefusal: asnlibRefusalMessage } : {}),
               ...(hiddenReplaced.length > 0 ? { hiddenReplaced } : {}),
               ...(emptyAtPlan.length > 0 ? { emptyAtPlan: [...emptyAtPlan].sort() } : {}),
@@ -901,15 +941,46 @@ export async function reconcile(
         // update (detectChangedDirectories): the template copy is complete,
         // and a reset:1 upload of the partial local tree would delete what
         // the pull missed and clear the marker that protects it.
+        //
+        // Every other directory is walked now, before planPush shows the plan
+        // (spec R4, S14): a refused link holds back its directory, and the
+        // followed links are known before the prompt.
         const blocked: BlockedDirectory[] = [];
         const planned: DirectoryType[] = [];
+        const createHashes: Record<string, string> = {};
+        const createFollowed: Partial<Record<DirectoryType, FollowedLink[]>> = {};
+        const workspaceRoot = path.resolve(options.workspaceRoot ?? process.cwd());
+        const follow: FollowOptions = {
+          workspaceRoot,
+          assignmentPath: configAssignment.path,
+          ...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
+        };
+        const createExcludes = publishExcludePatterns(config);
+        // No part-path check that throws: the walk refuses each directory
+        // whose real path leaves the workspace (`outside`, spec R1).
         for (const dir of directoriesForPart(config, part)) {
           const key = path.join(configAssignment.path, part.path, dir);
           if (lastPublishHistory?.content_state?.[key] === INCOMPLETE_PULL_MARKER) {
             blocked.push({ dir, reason: 'incomplete-pull' });
-          } else {
-            planned.push(dir);
+            continue;
           }
+          // Fail closed, as planPush did when it hashed created parts: a plan
+          // with an unreadable directory has no real content hash to carry.
+          let walked: Awaited<ReturnType<typeof hashUploadTree>>;
+          try {
+            walked = await hashUploadTree(path.resolve(workspaceRoot, key), createExcludes, follow);
+          } catch (err) {
+            throw new Error(
+              `Cannot compute push preconditions: failed to hash directory "${key}": ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          if (walked.refusal !== undefined) {
+            blocked.push(symlinkBlock(dir, walked.refusal));
+            continue;
+          }
+          createHashes[dir] = walked.hash;
+          if (walked.followed.length > 0) { createFollowed[dir] = walked.followed; }
+          planned.push(dir);
         }
         // On create every other directory is planned, so the guard applies here
         // too. The template is never evidence: it may live in another course.
@@ -929,11 +1000,18 @@ export async function reconcile(
             label: path.join(configAssignment.path, part.path),
           })
           : undefined;
+        // A refused asnlib's hash must not travel with the plan.
+        const createDirHashes = Object.fromEntries(
+          Object.entries(createHashes).filter(([dir]) => createDirs.includes(dir as DirectoryType)),
+        );
+        const createFollowedLinks = followedFor(createDirs, createFollowed);
         partActions.push({
           type: 'create',
           part,
           contentChanged: createDirs.length > 0,
           changedDirectories: createDirs,
+          ...(Object.keys(createDirHashes).length > 0 ? { dirHashes: createDirHashes } : {}),
+          ...(createFollowedLinks !== undefined ? { followedLinks: createFollowedLinks } : {}),
           ...(blocked.length > 0 ? { blockedDirectories: blocked } : {}),
           ...(refusal !== undefined ? { asnlibRefusal: refusal } : {}),
           ...(createLayout !== undefined

@@ -1907,7 +1907,9 @@ export async function inspectPull(
 
   // Run reconciliation to find orphans and stale assignments.
   // Pass ctx.events so "Fetching current state from Vocareum..." goes through events.
-  const plan = await reconcile(config, client, undefined, { workspaceRoot, events });
+  const plan = await reconcile(config, client, undefined, {
+    workspaceRoot, configPath: path.resolve(workspaceRoot, ctx.configPath), events,
+  });
 
   const staleAssignmentIds = new Set(plan.staleInConfig.map(s => s.assignment_id));
   const rubricFetcher = createRubricFetcher(
