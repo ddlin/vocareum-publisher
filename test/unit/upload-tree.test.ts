@@ -217,7 +217,7 @@ describe('listUploadTree / readUploadTree', () => {
     await put('a1/shared/sc/main.py', 'm');
     await fs.mkdir(abs('a1/p'), { recursive: true });
     await link(SC, '../shared/sc');
-    expect((await listUploadTree(abs(SC), [], follow)).refusal).toEqual({ case: 'dot-key', path: '.git/config' });
+    expect((await listUploadTree(abs(SC), [], follow)).refusal).toEqual({ case: 'dot-key', path: '.git' });
   });
 
   it('D7: a dot file under a synced dir under a linked part path is dot-key', async () => {
@@ -226,6 +226,26 @@ describe('listUploadTree / readUploadTree', () => {
     await link('a1/p', 'real-p');
     const listing = await listUploadTree(abs(SC), [], follow);
     expect(listing.refusal).toEqual({ case: 'dot-key', path: '.gitignore' });
+  });
+
+  it('D7: an empty dot-named folder under a link refuses dot-key (linked root and nested link)', async () => {
+    await put('a1/shared/sc/main.py', 'm');
+    await fs.mkdir(abs('a1/shared/sc/.private'), { recursive: true });
+    await fs.mkdir(abs('a1/p'), { recursive: true });
+    await link(SC, '../shared/sc');
+    expect((await listUploadTree(abs(SC), [], follow)).refusal).toEqual({ case: 'dot-key', path: '.private' });
+    expect((await listUploadTree(abs(SC), ['.private'], follow)).refusal).toBeUndefined();
+
+    await fs.rm(abs(SC));
+    await put(`${SC}/main.py`);
+    await put('shared/data/x.csv');
+    await fs.mkdir(abs('shared/data/.cache'), { recursive: true });
+    await link(`${SC}/data`, '../../../shared/data');
+    expect((await listUploadTree(abs(SC), [], follow)).refusal).toEqual({ case: 'dot-key', path: 'data/.cache' });
+    // A plain dot folder not reached through a link stays allowed.
+    await fs.rm(abs(`${SC}/data`));
+    await fs.mkdir(abs(`${SC}/.local`), { recursive: true });
+    expect((await listUploadTree(abs(SC), [], follow)).refusal).toBeUndefined();
   });
 
   it('D7: the link budget applies under a top-level-linked synced dir', async () => {
@@ -320,7 +340,7 @@ describe('listUploadTree / readUploadTree', () => {
     await put('shared/data/.ipynb_checkpoints/x-checkpoint.csv');
     await link(`${SC}/data`, '../../../shared/data');
     expect((await listUploadTree(abs(SC), [], follow)).refusal)
-      .toEqual({ case: 'dot-key', path: 'data/.ipynb_checkpoints/x-checkpoint.csv' });
+      .toEqual({ case: 'dot-key', path: 'data/.ipynb_checkpoints' });
     const listing = await listUploadTree(abs(SC), ['data/.ipynb_checkpoints/**'], follow);
     expect(listing.refusal).toBeUndefined();
     expect(listing.entries.map((e) => e.key)).toEqual(['data/x.csv']);

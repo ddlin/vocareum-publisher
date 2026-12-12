@@ -202,6 +202,10 @@ export async function listUploadTree(
         }
       } else if (dirent.isDirectory()) {
         if (outermostLink !== undefined) {
+          // Spec D5/D7: a dot-named entry a link brings in refuses the
+          // directory, an empty dot folder included (an exclude pattern
+          // matching it was applied above).
+          if (hasDotSegment(key)) { throw new SymlinkRefusedError({ case: 'dot-key', path: key }); }
           linkedDirs++;
           if (overBudget()) { throw new SymlinkRefusedError({ case: 'too-large', path: outermostLink }); }
         }
