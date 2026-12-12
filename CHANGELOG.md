@@ -54,11 +54,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only drops sources rewrites `vocareum.yaml` and reports `applied` ("Sources
   dropped: N"). `pull --json` lists such a part in `inspection.contentDrift`
   with empty `fileDiffs`.
-- **Pull checks files under a directory link that leaves the part.** Such a
-  path is still skipped (`escapes_part`) and never written, but pull now reads
-  its bytes read-only: when they differ from Vocareum's, or the path cannot be
-  followed, it drops the directory's `content_source`, so a later push of the
-  directory verifies Vocareum's copy first instead of overwriting the edit.
+- **Pull compares files under a link that leaves the part.** A path that
+  leaves the part through a directory link (or a synced directory that is such
+  a link) is now read read-only, by push's link rules, and never written or
+  deleted. Equal bytes count as compared (no warning, the stored hash can be
+  refreshed, so trust comes back once the shared files match Vocareum).
+  Different bytes, a path that cannot be followed, or a local file under such
+  a link (or a file link leaving the part) that Vocareum no longer has, is
+  skipped (`escapes_part`) and drops the directory's `content_source`, so the
+  next push that uploads the directory verifies Vocareum's copy first instead
+  of overwriting the edit or restoring the deleted file.
 - Help text for `pull --non-interactive` no longer says it makes no changes: it
   can still refresh stored hashes and drop content trust in `vocareum.yaml`.
 

@@ -942,6 +942,7 @@ describe('pull trust round trip (S11)', () => {
     entry: PublishHistory | undefined;
     result: Awaited<ReturnType<typeof applyPull>>;
     prompted: ReturnType<typeof vi.fn>;
+    drift: Awaited<ReturnType<typeof detectContentDrift>>;
   }> {
     m.downloadContent.mockResolvedValueOnce(Object.fromEntries(Object.entries(remote).map(([k, v]) => [k, Buffer.from(v)])));
     const warnings: Array<Record<string, unknown>> = [];
@@ -967,7 +968,7 @@ describe('pull trust round trip (S11)', () => {
     const result = await applyPull({ applyConfigUpdate: update } as unknown as LockedSession, ctx,
       { nonInteractive: true, verbose: false, skipContent: false }, inspection, r);
     const entry = (update.mock.calls[0]?.[0] as { publish_history?: PublishHistory[] } | undefined)?.publish_history?.[0];
-    return { warnings, entry, result, prompted };
+    return { warnings, entry, result, prompted, drift };
   }
 
   it('S11: Vocareum edited the linked copy, nothing else drifted → warning, exit 0, content_source dropped, no failed history entry', async () => {
@@ -1027,7 +1028,7 @@ describe('pull trust round trip (S11)', () => {
     return history({ [key('startercode')]: await localHash('startercode') });
   }
 
-  it('I3: Vocareum edit under a directory link leaving the part drops trust; next push refuses layout-unverified', async () => {
+  it('D8: Vocareum edit under a shared directory link drops trust; after the shared file matches, pull restores trust and push is a no-op', async () => {
     const dirs: DirectoryType[] = ['startercode'];
     const pushed = await dirLinkLeavingPart();
     const pushedHash = pushed.content_state[key('startercode')];
@@ -1042,6 +1043,46 @@ describe('pull trust round trip (S11)', () => {
     // Never written through the link.
     expect(await fs.readFile(path.join(root, 'shared/data/a.csv'), 'utf8')).toBe('x,y');
 
+    // A push that uploads verifies Vocareum's copy and refuses it while it differs.
+    await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
+    outcomes.startercode = { verified: false, check: 'mismatch', reason: 'hashes differ' };
+    const [refused] = await run(makeConfig(first.entry, { dirs }));
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(refused.blockedDirectories).toEqual([
+      { dir: 'startercode', reason: 'layout-unverified', check: 'mismatch', detail: 'hashes differ' },
+    ]);
+
+    // The user drops the edit and makes the shared file match Vocareum.
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
+    await writeFiles('shared/data', { 'a.csv': 'x,z' });
+    const second = await pull(makeConfig(first.entry, { dirs }), { 'startercode/a.py': '1', 'startercode/data/a.csv': 'x,z' });
+    expect(second.warnings).toEqual([]);
+    expect(second.result.hashesRefreshed).toBe(1);
+    expect(second.entry?.content_state[key('startercode')]).toBe(await localHash('startercode'));
+    expect(second.entry?.content_source?.[key('startercode')]).toBe('elite');
+
+    // Trust is back: push is a no-op and reads nothing from Vocareum.
+    verify.mockClear();
+    delete outcomes.startercode;
+    const [noop] = await run(makeConfig(second.entry, { dirs }));
+    expect(verify).not.toHaveBeenCalled();
+    expect(noop.blockedDirectories).toBeUndefined();
+    expect(noop.changedDirectories ?? []).toEqual([]);
+  });
+
+  it('D8: file deleted on Vocareum under a shared directory link drops trust; next push that uploads refuses layout-unverified', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    const pushed = await dirLinkLeavingPart();
+    const pushedHash = pushed.content_state[key('startercode')];
+
+    const first = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1' });
+    expect(first.prompted).not.toHaveBeenCalled();
+    expect(first.result.sourcesDropped).toBe(1);
+    expect(first.entry?.content_state[key('startercode')]).toBe(pushedHash);
+    expect(first.entry?.content_source?.[key('startercode')]).toBeUndefined();
+    // No deletion is applied through the link.
+    expect(await fs.readFile(path.join(root, 'shared/data/a.csv'), 'utf8')).toBe('x,y');
+
     await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
     outcomes.startercode = { verified: false, check: 'mismatch', reason: 'hashes differ' };
     const [refused] = await run(makeConfig(first.entry, { dirs }));
@@ -1051,20 +1092,65 @@ describe('pull trust round trip (S11)', () => {
     ]);
   });
 
-  it('I3: equal bytes under the directory link keep trust and stay skipped', async () => {
+  it('D8: file deleted on Vocareum behind a cross-part file link drops trust; next push that uploads refuses layout-unverified', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
+    await writeFiles('shared', { 'data.csv': 'x,y' });
+    await link('../../../shared/data.csv', 'lab1/part1/startercode/data.csv');
+    const pushed = history({ [key('startercode')]: await localHash('startercode') });
+
+    const first = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1' });
+    expect(first.result.sourcesDropped).toBe(1);
+    expect(first.entry?.content_source?.[key('startercode')]).toBeUndefined();
+    expect(await fs.readFile(path.join(root, 'shared/data.csv'), 'utf8')).toBe('x,y');
+    expect((await fs.lstat(path.join(root, 'lab1/part1/startercode/data.csv'))).isSymbolicLink()).toBe(true);
+
+    await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
+    outcomes.startercode = { verified: false, check: 'mismatch', reason: 'hashes differ' };
+    const [refused] = await run(makeConfig(first.entry, { dirs }));
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(refused.blockedDirectories).toEqual([
+      { dir: 'startercode', reason: 'layout-unverified', check: 'mismatch', detail: 'hashes differ' },
+    ]);
+  });
+
+  it('D8: equal bytes under the link → no warning-only skip, trust kept, nothing written through the link', async () => {
     const dirs: DirectoryType[] = ['startercode'];
     const pushed = await dirLinkLeavingPart();
+    const before = await fs.stat(path.join(root, 'shared/data/a.csv'));
 
     const first = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1', 'startercode/data/a.csv': 'x,y' });
-    // No comparison credit (D4): still an escapes_part skip.
-    expect(first.warnings).toContainEqual(expect.objectContaining({
-      code: 'symlink_skipped', data: expect.objectContaining({ path: 'startercode/data/a.csv', reason: 'escapes_part' }),
-    }));
-    expect(first.result.hashesRefreshed ?? 0).toBe(0);
-    // Trust kept: no source dropped, so the stored record still stands.
+    expect(first.warnings).toEqual([]);
+    expect(first.drift).toEqual([]);
     expect(first.result.sourcesDropped ?? 0).toBe(0);
     if (first.entry !== undefined) {
       expect(first.entry.content_source?.[key('startercode')]).toBe('push');
     }
+    const after = await fs.stat(path.join(root, 'shared/data/a.csv'));
+    expect(await fs.readFile(path.join(root, 'shared/data/a.csv'), 'utf8')).toBe('x,y');
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+  });
+
+  it('D8: a synced directory linked out of the part: equal → compared; Vocareum edit → trust dropped, never written', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    await writeFiles('shared/sc', { 'a.py': '1' });
+    await fs.mkdir(path.join(root, 'lab1/part1'), { recursive: true });
+    await link('../../shared/sc', 'lab1/part1/startercode');
+    const pushed = history({ [key('startercode')]: await localHash('startercode') });
+
+    const equal = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1' });
+    expect(equal.warnings).toEqual([]);
+    expect(equal.drift).toEqual([]);
+
+    const edited = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '2' });
+    expect(edited.warnings).toContainEqual(expect.objectContaining({
+      code: 'symlink_skipped', data: expect.objectContaining({ reason: 'escapes_part' }),
+    }));
+    expect(edited.entry?.content_source?.[key('startercode')]).toBeUndefined();
+    expect(await fs.readFile(path.join(root, 'shared/sc/a.py'), 'utf8')).toBe('1');
+
+    const removed = await pull(makeConfig(pushed, { dirs }), {});
+    expect(removed.entry?.content_source?.[key('startercode')]).toBeUndefined();
+    expect(await fs.readFile(path.join(root, 'shared/sc/a.py'), 'utf8')).toBe('1');
   });
 });

@@ -695,7 +695,7 @@ describe('pull trust and equal bytes (#34 R9, D6)', () => {
       .toEqual({ result: 'applied', category: undefined });
   });
 
-  it('a directory link out of the part stays as today (D4): skipped, no trust drop from the directory entry', async () => {
+  it('D8: a directory link out of the part with equal bytes is compared: no skip, hash refreshed, no drift', async () => {
     await put('shared/dir/x.txt', 'SAME');
     await put('asn1/startercode/a.py', 'same');
     await fs.symlink('../../shared/dir', path.join(workspaceRoot, 'asn1/startercode/sub'));
@@ -705,8 +705,8 @@ describe('pull trust and equal bytes (#34 R9, D6)', () => {
     });
     const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
     const run = await fullCheck(config);
-    expect(skipCodes(run)).toContainEqual(expect.objectContaining({ path: 'startercode/sub/x.txt', reason: 'escapes_part' }));
-    expect(run.refreshes).toEqual([]);
+    expect(skipCodes(run)).toEqual([]);
+    expect(run.refreshes).toEqual([expect.objectContaining({ stateKey: SC })]);
     expect(run.drift).toEqual([]);
   });
 

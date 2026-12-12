@@ -32,7 +32,7 @@ import {
   readDirectory,
   compileExcludedPathMatcher,
 } from '../../utils/files';
-import { resolveFollowableLink, type FollowOptions } from '../../utils/upload-tree';
+import { listUploadTree, resolveFollowableLink, type FollowOptions, type UploadTreeListing } from '../../utils/upload-tree';
 import { hasDotSegment } from '../../utils/dot-paths';
 import { isPathConfinedToBase, resolvesToHiddenTarget } from '../../utils/path-security';
 import { getCommitSha, getGitUserName } from '../../utils/git';
@@ -1670,15 +1670,17 @@ export async function detectContentDrift(
         // The hash of what is about to be compared, taken before the
         // comparison reads a file: an edit before this point shows up as a
         // diff, an edit after it changes the second hash below.
-        // Only directories confined to the part are hashed: the hash follows
-        // a top-level symlink, and the check must read nothing outside the
-        // part (a `data -> $HOME` link would otherwise be read in full). A
-        // directory absent here has no `before` and is never refreshed.
+        // The hash follows links only by R1, so a link out of the workspace
+        // (`data -> $HOME`) is refused before anything is read, and what a
+        // link brings in is bounded by the walker's budget. A directory
+        // linked out of the part is hashed too: D8 compares it read-only and
+        // may refresh it. A directory absent here has no `before` and is
+        // never refreshed.
         const checkedHashes = new Map<DirectoryType, string>();
         if (refreshes !== undefined && baseExists) {
           for (const dir of directories) {
             const dirAbs = path.join(localBaseAbs, dir);
-            if (!await pathExists(dirAbs) || !await isPathConfinedToBase(localBaseAbs, dirAbs)) { continue; }
+            if (!await pathExists(dirAbs)) { continue; }
             const hash = await directoryHashIfPresent(dirAbs, hashingExcludes, { workspaceRoot, configPath, assignmentPath: assignment.path });
             if (hash !== undefined) { checkedHashes.set(dir, hash); }
           }
@@ -1709,25 +1711,22 @@ export async function detectContentDrift(
         const follow: FollowOptions = {
           workspaceRoot, assignmentPath: assignment.path, ...(configPath !== undefined ? { configPath } : {}),
         };
+        /** Drop the stored trust of the directory holding a part-relative path (D6, D8). */
+        const dropTrust = (partRelative: string): void => {
+          const key = path.join(localBasePath, partRelative.split('/')[0]);
+          if (Object.hasOwn(contentSource, key)) { trustDrops.add(key); }
+        };
         // A skipped remote file whose local path is a file link: unless the
         // link follows and its bytes equal Vocareum's, Vocareum's copy may
         // hold an edit no local hash describes, so the directory's stored
-        // hash is no longer trusted to describe Vocareum (D6). A path that
-        // leaves the part through a directory link (`viaDirectoryLink`) is
-        // judged the same way on its full path (final review I3): equal bytes
-        // keep trust but earn no comparison credit (D4).
+        // hash is no longer trusted to describe Vocareum (D6).
         const dropTrustUnlessEqual = async (
-          remotePath: string, localPath: string, remote: Buffer | string, viaDirectoryLink = false,
+          remotePath: string, localPath: string, remote: Buffer | string,
         ): Promise<void> => {
           const fsp = await import('fs/promises');
           const isLink = await fsp.lstat(localPath).then((st) => st.isSymbolicLink(), () => false);
-          if (isLink) {
-            if (await linkedFileEqualsRemote(localPath, remote, follow)) { return; }
-          } else if (!viaDirectoryLink || await followedPathEqualsRemote(localPath, remote, follow)) {
-            return;
-          }
-          const key = path.join(localBasePath, remotePath.split('/')[0]);
-          if (Object.hasOwn(contentSource, key)) { trustDrops.add(key); }
+          if (!isLink || await linkedFileEqualsRemote(localPath, remote, follow)) { return; }
+          dropTrust(remotePath);
         };
 
         for (const [remotePath, remoteContent] of Object.entries(remoteFiles)) {
@@ -1735,12 +1734,10 @@ export async function detectContentDrift(
           const localPath = path.join(localBaseAbs, remotePath);
           if (baseExists) {
             if (!await isPathConfinedToBase(localBaseAbs, localPath)) {
-              // R9 covers every file link at a remote file's path, so one into
-              // a shared folder elsewhere in the workspace is compared too.
-              // Only the link itself may leave the part: a path that escapes
-              // through a directory link stays as today (D4). Never written.
-              if (await isPathConfinedToBase(localBaseAbs, path.dirname(localPath)) &&
-                  await linkedFileEqualsRemote(localPath, remoteContent, follow)) {
+              // A path that leaves the part through a link, a file link (R9)
+              // or a directory link (D8), is compared read-only, bounded by
+              // R1. Equal bytes count as compared; it is never written.
+              if (await followedPathEqualsRemote(localPath, remoteContent, follow)) {
                 equalEscapingLinks.add(remotePath);
                 continue;
               }
@@ -1753,7 +1750,9 @@ export async function detectContentDrift(
                 { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'escapes_part' } });
               omittedDirs.add(remotePath.split('/')[0]);
               unsyncedSkips.push({ path: remotePath, reason: 'escapes_part', remote: true });
-              await dropTrustUnlessEqual(remotePath, localPath, remoteContent, true);
+              // Different bytes, or a path that does not follow: Vocareum's
+              // copy may hold an edit no local hash describes (D6, D8).
+              dropTrust(remotePath);
               continue;
             }
             // A link that resolves into a dot path (`alias -> ../.private`):
@@ -1813,13 +1812,49 @@ export async function detectContentDrift(
         const shadowedByLink = new Set<string>();
         // Directories whose local side was not fully read: never refreshed.
         const unproven = new Set<DirectoryType>();
+        // D8: what a path leaving the part brings in, listed read-only by the
+        // push walker (R1, dot entries, budget), once per synced directory.
+        const escapeListings = new Map<DirectoryType, UploadTreeListing>();
+        /**
+         * Whether everything a part-relative path that leaves the part brings
+         * in was compared equal with Vocareum: every local file under it has
+         * a remote file the remote loop found equal, and every remote file
+         * under it was found equal. A local file missing on Vocareum, or a
+         * path the walker refuses, is not. Read-only: nothing is written or
+         * deleted through the link (D4).
+         */
+        const escapeComparedEqual = async (dir: DirectoryType, partKey: string): Promise<boolean> => {
+          let listing = escapeListings.get(dir);
+          if (listing === undefined) {
+            listing = await listUploadTree(path.join(localBaseAbs, dir), hashingExcludes, follow);
+            escapeListings.set(dir, listing);
+          }
+          if (listing.refusal !== undefined) { return false; }
+          const prefix = partKey === dir ? '' : partKey.slice(dir.length + 1);
+          const under = (k: string): boolean => prefix === '' || k === prefix || k.startsWith(`${prefix}/`);
+          let equal = true;
+          for (const entry of listing.entries) {
+            if (!under(entry.key)) { continue; }
+            const remoteKey = `${dir}/${entry.key}`;
+            if (!equalEscapingLinks.has(remoteKey)) { equal = false; }
+          }
+          const remoteBase = prefix === '' ? dir : `${dir}/${prefix}`;
+          for (const remoteKey of Object.keys(remoteFiles)) {
+            const inside = remoteKey === remoteBase || remoteKey.startsWith(`${remoteBase}/`);
+            if (inside && !equalEscapingLinks.has(remoteKey)) { equal = false; }
+          }
+          return equal;
+        };
         for (const dir of directories) {
           const localDirPath = path.join(localBaseAbs, dir);
           if (!await pathExists(localDirPath)) { continue; }
           // Never walk a directory that resolves outside the part directory — a
           // 'deleted' diff here would make apply's fs.unlink follow the symlink
-          // and remove a file outside the workspace.
+          // and remove a file outside the workspace. It is compared read-only
+          // instead (D8): fully equal counts as compared.
           if (!await isPathConfinedToBase(localBaseAbs, localDirPath)) {
+            if (await escapeComparedEqual(dir, dir)) { continue; }
+            dropTrust(dir);
             unproven.add(dir);
             warnFn(`Skipping "${dir}/" in content drift check for "${assignment.name}": path escapes the local part directory through a symlink`,
               { code: 'symlink_skipped', data: { assignment: assignment.name, path: `${dir}/`, reason: 'escapes_part' } });
@@ -1832,9 +1867,18 @@ export async function detectContentDrift(
           }
 
           const walked = await walkLocalDirectory(localBaseAbs, dir, isLocalExcluded, onLocalExcluded);
-          // An escaping file link the remote-file loop compared equal is a
-          // compared file, not an escape.
-          walked.escaped = walked.escaped.filter((key) => !equalEscapingLinks.has(key));
+          // An escaping link whose every file the remote-file loop compared
+          // equal is compared, not an escape (R9, D8). Any other escape may
+          // hide a Vocareum edit or deletion no local hash describes: the
+          // directory's trust is dropped (D8), and nothing is written or
+          // deleted through the link.
+          const stillEscaped: string[] = [];
+          for (const escapedKey of walked.escaped) {
+            if (equalEscapingLinks.has(escapedKey) || await escapeComparedEqual(dir, escapedKey)) { continue; }
+            stillEscaped.push(escapedKey);
+            dropTrust(escapedKey);
+          }
+          walked.escaped = stillEscaped;
           if (walked.escaped.length > 0 || walked.errors.length > 0 || walked.unresolved.length > 0) {
             unproven.add(dir);
           }
