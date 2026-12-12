@@ -8,13 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Diagnostic `symlink_followed` (warn): push or `status --json` will upload a
-  copy of what a link points to. Data: `assignment`, `part`, `directory`,
-  `path`, `target`.
+- Diagnostic `symlink_followed` (warn): push will upload a copy of what a link
+  points to (also reported by `status --json`). Data: `assignment`, `part`
+  (the part path), `directory`, `path`, `target`.
 - `directory_blocked` reason `symlink` (with `detail`); `part_id` may be `null`
   for a part not yet created.
 - `schema_version` is `"1.3"` (was `"1.2"`).
-
 - `pull --json` `applied.directoriesNotSynced`, and a `Not synced:` summary
   line: directories pull wrote into but left unsynced because of a skipped
   path. `applied.filesNotWritten` now also counts Vocareum files skipped for a
@@ -39,8 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Files changed after the plan was shown are refused.** Push walks each
   directory again before uploading; if the files, or the bytes a link points to,
   changed since the plan, that directory is refused (`directory_blocked` reason
-  `changed-since-plan`, `detail: "content-changed"`; "Run vocgit push again") instead of uploading content nobody confirmed.
-- **Pull's rule for a lone skipped link changed** (#30, D6). A local file link at
+  `changed-since-plan`, `detail: "content-changed"`; "Run vocgit push again")
+  instead of uploading content nobody confirmed.
+- **Pull's rule for a lone skipped link changed** (#30). A local file link at
   a Vocareum file's path is now read through: equal bytes count as compared (no
   warning, hash refreshed, never written through). Different bytes, or a link
   pull cannot follow, is still skipped, and now also drops the directory's
@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only drops sources rewrites `vocareum.yaml` and reports `applied` ("Sources
   dropped: N"). `pull --json` lists such a part in `inspection.contentDrift`
   with empty `fileDiffs`.
+- **Pull checks files under a directory link that leaves the part.** Such a
+  path is still skipped (`escapes_part`) and never written, but pull now reads
+  its bytes read-only: when they differ from Vocareum's, or the path cannot be
+  followed, it drops the directory's `content_source`, so a later push of the
+  directory verifies Vocareum's copy first instead of overwriting the edit.
 - Help text for `pull --non-interactive` no longer says it makes no changes: it
   can still refresh stored hashes and drop content trust in `vocareum.yaml`.
 

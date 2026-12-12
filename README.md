@@ -435,7 +435,7 @@ With `--abort-on-error` (or `publish_options.abort_on_error`), a refusal stops t
 
 Push follows symlinks. For each link in a directory it uploads a copy of what the link points to, never the link itself. The link on Vocareum is lost: Vocareum gets a regular file (or a directory of regular files) at the link's path. Files that pull brought down as plain copies of Vocareum's symlinks are copies already, so nothing changes for them. A hard link is an ordinary file and is uploaded as one.
 
-Following is never silent. Push prints a `symlink_followed` warning for each link it will upload, before it asks to proceed. `status --json` reports the same warning for every link it finds. A directory link gets one warning; the files under it are not listed one by one. Nothing is reported for a directory with nothing to upload, or for a link that `exclude_patterns` excludes.
+Following is never silent. Push prints a `symlink_followed` warning for each link it will upload, before it asks to proceed. `status --json` reports the same warning for every link it finds. A directory link gets one warning, not one per file under it (a link nested inside it gets its own). Push reports nothing for a directory with nothing to upload, or for a link that `exclude_patterns` excludes.
 
 A link may point anywhere inside the workspace (the directory that holds `vocareum.yaml`), including into another assignment's folder or a shared folder outside the part. Keep secrets out of any folder a link can reach, or put them in dot-named paths, which push never follows into through a link inside a synced directory. A synced directory that is itself a link is different: its target's dot files upload as its own (see below).
 
