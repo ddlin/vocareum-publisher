@@ -74,7 +74,8 @@ describe('scanLocalContent', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(tempDir, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: tempDir },
     );
     const config = makeConfig({
       publish_history: [{
@@ -97,7 +98,8 @@ describe('scanLocalContent', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(tempDir, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: tempDir },
     );
     const config = makeConfig({
       publish_history: [{
@@ -122,7 +124,8 @@ describe('scanLocalContent', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(tempDir, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: tempDir },
     );
     const config = makeConfig({
       publish_history: [{
@@ -182,7 +185,8 @@ describe('scanLocalContent', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(tempDir, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: tempDir },
     );
     const config = makeConfig({
       publish_history: [{
@@ -469,7 +473,7 @@ describe('scanLocalContent', () => {
 
   it('a real hash (a later complete pull) unblocks the directory', async () => {
     const key = path.join('lab1', 'part1', 'startercode');
-    const hash = await calculateDirectoryHash(path.join(tempDir, key), []);
+    const hash = await calculateDirectoryHash(path.join(tempDir, key), [], { workspaceRoot: tempDir });
     const { changedDirs, blockedDirs } = await detectChangedDirectories(
       'lab1', 'part1', ['startercode'],
       { timestamp: '2026-06-02T00:00:00Z', commit_sha: 'abc', published_by: 'test', status: 'success', content_state: { [key]: hash } },
@@ -522,7 +526,8 @@ describe('scanLocalContent', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(tempDir, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: tempDir },
     );
     const config = makeConfig({
       publish_history: [

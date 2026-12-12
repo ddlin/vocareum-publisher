@@ -44,7 +44,8 @@ describe('workspace root context (E2E)', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(workspace, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: workspace },
     );
 
     await fs.writeFile(path.join(workspace, 'vocareum.yaml'), `version: "1.0"

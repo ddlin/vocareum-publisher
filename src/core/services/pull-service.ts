@@ -32,6 +32,7 @@ import {
   readDirectory,
   compileExcludedPathMatcher,
 } from '../../utils/files';
+import type { FollowOptions } from '../../utils/upload-tree';
 import { hasDotSegment } from '../../utils/dot-paths';
 import { isPathConfinedToBase, resolvesToHiddenTarget } from '../../utils/path-security';
 import { getCommitSha, getGitUserName } from '../../utils/git';
@@ -373,6 +374,8 @@ export interface HashRefresh {
   directoryAbs: string;
   /** Exclusion-aware local hash of the content the check compared. */
   hash: string;
+  /** Workspace-relative assignment path, so the apply-time rehash judges links as the check did. */
+  assignmentPath?: string;
   /** What the check's read of the directory proves, for its `content_source`. Never serialized. */
   read?: DirectoryRead;
 }
@@ -959,6 +962,8 @@ async function importAssignment(
   /** `user`: the config's own exclude_patterns (remote walk); `hashing`:
    *  publishExcludePatterns (the hash push compares against). */
   excludes: { user: string[]; hashing: string[] } = { user: [], hashing: publishExcludePatterns({}) },
+  /** Absolute config path: a link to it refuses the directory's hash. */
+  configPath?: string,
 ): Promise<ImportResult> {
   const assignmentId = orphan.id;
   // localPath is user-typed at the import prompt — confine it before any writes.
@@ -1155,7 +1160,8 @@ async function importAssignment(
       }
 
       try {
-        const hash = await calculateDirectoryHash(dirPath, excludes.hashing);
+        // A link the walker refuses throws here, so no hash is recorded (spec R4).
+        const hash = await calculateDirectoryHash(dirPath, excludes.hashing, { workspaceRoot, configPath, assignmentPath: localPath });
         contentState[stateKey] = hash;
         sourceWrites.set(stateKey, sourceWriteFor(readsByKey.get(stateKey), hash));
 
@@ -1453,11 +1459,16 @@ function stillIncompleteReason(dirs: readonly DirectoryType[]): string {
  * excluded files — so existence is checked first: a vanished directory must
  * never be blessed with the empty hash.
  */
-async function directoryHashIfPresent(dirAbs: string, excludePatterns: string[]): Promise<string | undefined> {
+async function directoryHashIfPresent(
+  dirAbs: string,
+  excludePatterns: string[],
+  follow: FollowOptions,
+): Promise<string | undefined> {
   const fs = await import('fs/promises');
   try {
     if (!(await fs.stat(dirAbs)).isDirectory()) { return undefined; }
-    return await calculateDirectoryHash(dirAbs, excludePatterns);
+    // A refused link throws SymlinkRefusedError: no hash, so nothing advances (spec R4).
+    return await calculateDirectoryHash(dirAbs, excludePatterns, follow);
   } catch {
     return undefined;
   }
@@ -1497,6 +1508,8 @@ export async function detectContentDrift(
   refreshes?: HashRefresh[],
   /** The run's layout resolver. Absent: a check-local one over `client`. */
   layouts?: PartLayoutResolver,
+  /** Absolute config path: a link to it refuses a directory's hash. */
+  configPath?: string,
 ): Promise<AssignmentContentDrift[]> {
   const driftList: AssignmentContentDrift[] = [];
   const excludedIds = new Set(config.vocareum.excluded_assignments ?? []);
@@ -1616,7 +1629,7 @@ export async function detectContentDrift(
           for (const dir of directories) {
             const dirAbs = path.join(localBaseAbs, dir);
             if (!await pathExists(dirAbs) || !await isPathConfinedToBase(localBaseAbs, dirAbs)) { continue; }
-            const hash = await directoryHashIfPresent(dirAbs, hashingExcludes);
+            const hash = await directoryHashIfPresent(dirAbs, hashingExcludes, { workspaceRoot, configPath, assignmentPath: assignment.path });
             if (hash !== undefined) { checkedHashes.set(dir, hash); }
           }
         }
@@ -1802,13 +1815,16 @@ export async function detectContentDrift(
                 omittedDirs.has(dir) || unproven.has(dir) || shadowedDirs.has(dir)) {
               continue;
             }
-            const after = await directoryHashIfPresent(path.join(localBaseAbs, dir), hashingExcludes);
+            const after = await directoryHashIfPresent(
+              path.join(localBaseAbs, dir), hashingExcludes, { workspaceRoot, configPath, assignmentPath: assignment.path },
+            );
             if (after !== before) { continue; }
             assignmentRefreshes.push({
               assignmentName: assignment.name,
               stateKey,
               directoryAbs: path.join(localBaseAbs, dir),
               hash: after,
+              assignmentPath: assignment.path,
               read: reads.get(dir),
             });
             refreshed.add(dir);
@@ -1927,6 +1943,7 @@ export async function inspectPull(
       (message) => events.emit({ level: 'debug', message }),
       hashRefresh,
       layouts,
+      path.resolve(workspaceRoot, ctx.configPath),
     );
   }
   emitOwnLayoutUnproven(ctx, layouts);
@@ -1955,6 +1972,7 @@ export async function applyPull(
   reporter?: UnknownFieldReporter
 ): Promise<PullResult> {
   const { effectiveConfig: config, client, workspaceRoot, events } = ctx;
+  const absConfigPath = path.resolve(workspaceRoot, ctx.configPath);
   const verbose = req.verbose ?? false;
   const skipContent = req.skipContent ?? false;
   const layouts = layoutResolverFor(ctx);
@@ -2042,6 +2060,7 @@ export async function applyPull(
             rubricFetcher,
             pullZipFor(req.zip, config),
             { user: userExcludePatterns(config), hashing: publishExcludePatterns(config) },
+            absConfigPath,
           );
 
           newAssignments.push(assignment);
@@ -2429,7 +2448,10 @@ export async function applyPull(
             const stateKey = path.join(localBasePath, dir);
             const dirPath = path.join(localBaseAbs, dir);
             try {
-              const hash = await calculateDirectoryHash(dirPath, excludePatterns);
+              // A refused link throws here: the stored hash is not advanced (spec R4).
+              const hash = await calculateDirectoryHash(
+                dirPath, excludePatterns, { workspaceRoot, configPath: absConfigPath, assignmentPath: drift.assignmentPath },
+              );
               importedContentState[stateKey] = hash;
               sourceWrites.set(stateKey, sourceWriteFor(partDrift.directoryReads?.[dir], hash));
             } catch {
@@ -2464,7 +2486,9 @@ export async function applyPull(
     // Spec rule 4: no blind blessing. The directory must still be there and
     // hash to what the check compared, or a file edited (or the directory
     // removed) while a prompt was open would be recorded as pushed.
-    const current = await directoryHashIfPresent(entry.directoryAbs, refreshExcludes);
+    const current = await directoryHashIfPresent(
+      entry.directoryAbs, refreshExcludes, { workspaceRoot, configPath: absConfigPath, assignmentPath: entry.assignmentPath },
+    );
     if (current === entry.hash) {
       importedContentState[entry.stateKey] = current;
       sourceWrites.set(entry.stateKey, sourceWriteFor(entry.read, current));

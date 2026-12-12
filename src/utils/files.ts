@@ -10,6 +10,8 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import type { FileMap } from '../types/api';
 import { deepestExistingRealpath, isLexicallyInside, isPathConfinedToBase } from './path-security';
+// Circular with upload-tree.ts; both sides only call each other at run time.
+import { hashUploadTree, SymlinkRefusedError, type FollowOptions } from './upload-tree';
 
 /**
  * Error for file operation failures
@@ -144,7 +146,15 @@ function matchGlobSegments(pattern: string[], value: string[]): boolean {
   return match(0, 0);
 }
 
-function compileExcludeMatchers(patterns: string[]): (relativePath: string) => boolean {
+/**
+ * Compile exclude patterns into an exact-path predicate (no ancestor
+ * matching). Push's upload walk uses it, so a pattern such as `data` excludes
+ * that entry and, by not descending, its subtree.
+ *
+ * @param patterns - Glob patterns relative to the synced directory
+ * @returns Predicate over `/`- or `\\`-separated relative paths
+ */
+export function compileExcludeMatchers(patterns: string[]): (relativePath: string) => boolean {
   const compiled = patterns.map(splitGlob);
   return (relativePath: string): boolean => {
     const parts = splitGlob(relativePath);
@@ -214,49 +224,23 @@ export function compileExcludedSubtreeMatcher(patterns: string[]): (relativePath
 }
 
 /**
- * Calculate SHA256 hash of a directory's contents
+ * Calculate SHA256 hash of a directory's contents, through the follow-aware
+ * upload walker (#34), so it describes exactly the file set push uploads.
  *
  * @param dirPath - Directory to hash
  * @param excludePatterns - Patterns to exclude
+ * @param follow - How symlinks are judged (workspace, config, assignment)
  * @returns SHA256 hash string
+ * @throws SymlinkRefusedError when a link refuses the directory
  */
 export async function calculateDirectoryHash(
   dirPath: string,
-  excludePatterns: string[] = []
+  excludePatterns: string[],
+  follow: FollowOptions,
 ): Promise<string> {
-  const filePaths = await listDirectoryFiles(dirPath, excludePatterns);
-  const entries: Array<[string, string]> = [];
-  for (const filePath of filePaths) {
-    entries.push([filePath, await hashFile(path.join(dirPath, filePath))]);
-  }
-  return combineFileHashes(entries);
-}
-
-async function listDirectoryFiles(
-  dirPath: string,
-  excludePatterns: string[] = []
-): Promise<string[]> {
-  const result: string[] = [];
-  const shouldExclude = compileExcludeMatchers(excludePatterns);
-
-  async function walk(currentPath: string, basePath: string): Promise<void> {
-    const entries = await fs.readdir(currentPath, { withFileTypes: true });
-    for (const entry of entries) {
-      const fullPath = path.join(currentPath, entry.name);
-      const relativePath = path.relative(basePath, fullPath);
-      if (shouldExclude(relativePath)) { continue; }
-      if (entry.isDirectory()) {
-        await walk(fullPath, basePath);
-      } else if (entry.isFile()) {
-        result.push(relativePath);
-      }
-    }
-  }
-
-  if (await pathExists(dirPath)) {
-    await walk(dirPath, dirPath);
-  }
-  return result;
+  const result = await hashUploadTree(dirPath, excludePatterns, follow);
+  if (result.refusal !== undefined) { throw new SymlinkRefusedError(result.refusal); }
+  return result.hash;
 }
 
 /** SHA-256 hex of a file's bytes; the one per-file digest both hash paths use. */
@@ -264,7 +248,13 @@ function hashBytes(bytes: Buffer | string): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
-async function hashFile(filePath: string): Promise<string> {
+/**
+ * Stream a file's SHA-256 hex digest.
+ *
+ * @param filePath - File to hash
+ * @returns Hex digest
+ */
+export async function hashFileStream(filePath: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
     const stream = createReadStream(filePath);
@@ -279,8 +269,9 @@ async function hashFile(filePath: string): Promise<string> {
  * in-memory paths so they cannot diverge.
  *
  * @param entries - `[relativePath, fileHash]` pairs in any order
+ * @returns SHA256 hash string
  */
-function combineFileHashes(entries: Array<[string, string]>): string {
+export function combineFileHashes(entries: Array<[string, string]>): string {
   if (entries.length === 0) {
     return crypto.createHash('sha256').update('empty').digest('hex');
   }

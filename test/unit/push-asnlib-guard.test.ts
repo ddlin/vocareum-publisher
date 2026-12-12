@@ -180,7 +180,7 @@ beforeEach(async () => {
   ) => {
     uploads.push({ partId, dir });
     syncCalls.push({ partId, dir, options });
-    return { succeeded: [], failed: [], directoryHash: await calculateDirectoryHash(local, options.excludePatterns ?? []) };
+    return { succeeded: [], failed: [], directoryHash: await calculateDirectoryHash(local, options.excludePatterns ?? [], { workspaceRoot: root }) };
   });
 });
 
@@ -234,7 +234,7 @@ function remoteFrom(labs: Lab[]): void {
 }
 
 async function hashOf(config: Config, lab: string, dir: DirectoryType): Promise<string> {
-  return calculateDirectoryHash(path.join(root, lab, 'part1', dir), publishExcludePatterns(config));
+  return calculateDirectoryHash(path.join(root, lab, 'part1', dir), publishExcludePatterns(config), { workspaceRoot: root });
 }
 
 /** History in which every listed directory matches local, except `stale`. */

@@ -277,7 +277,7 @@ export async function detectChangedDirectories(
     if (known !== undefined) { return known; }
     await assertConfinedToWorkspace(baseDir, key);
     // Same exclude patterns as the publisher, so the hashes compare.
-    return calculateDirectoryHash(path.resolve(baseDir, key), excludePatterns);
+    return calculateDirectoryHash(path.resolve(baseDir, key), excludePatterns, { workspaceRoot: baseDir, assignmentPath });
   };
 
   if (forceAll) {

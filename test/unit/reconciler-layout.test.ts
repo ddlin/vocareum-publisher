@@ -139,11 +139,11 @@ function remoteParts(ids: Array<[string, string]>): void {
 const key = (part: string, dir: string): string => path.join('lab1', part, dir);
 
 async function localHash(part: string, dir: DirectoryType): Promise<string> {
-  return calculateDirectoryHash(path.join(root, key(part, dir)), publishExcludePatterns(makeConfig([], undefined)));
+  return calculateDirectoryHash(path.join(root, key(part, dir)), publishExcludePatterns(makeConfig([], undefined)), { workspaceRoot: root });
 }
 
 async function emptyHash(): Promise<string> {
-  return calculateDirectoryHash(path.join(root, 'definitely-missing'), []);
+  return calculateDirectoryHash(path.join(root, 'definitely-missing'), [], { workspaceRoot: root });
 }
 
 function history(state: Record<string, string>, sources: Record<string, 'push' | 'elite' | 'container'> = {}): PublishHistory {

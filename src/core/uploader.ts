@@ -54,7 +54,7 @@ export async function uploadDirectory(
     return {
       succeeded: [],
       failed: [],
-      directoryHash: await calculateDirectoryHash(localPath, options.excludePatterns),
+      directoryHash: await calculateDirectoryHash(localPath, options.excludePatterns ?? [], { workspaceRoot }),
       uploaded: false,
     };
   }

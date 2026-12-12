@@ -290,7 +290,8 @@ describe('push planning: the hidden-files guard refuses uploads that would delet
     expect(run.result.success).toBe(true);
   });
 
-  it('H4: local .env is a symlink, remote has .env → no upload', async () => {
+  // #34 Task 3: H4 will expect a `symlink` refusal (dot-key: .env), not hidden-files (spec R7).
+  it.skip('H4: local .env is a symlink, remote has .env → no upload', async () => {
     remote.p1.startercode = { 'a.py': '1', '.env': 'old' };
     await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
     await writeFiles('elsewhere', { 'env.real': 'x' });

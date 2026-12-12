@@ -277,7 +277,7 @@ describe('X: pull with exclude_patterns through the CLI', () => {
     cleanups.push(() => served.server.close());
     const dir = workspace(served.baseUrl, { configured: true, patterns: [VENV], local: LOCAL });
     const dataDir = join(dir, 'lab-one', 'data');
-    const stale = await calculateDirectoryHash(dataDir, BASE_EXCLUDES);
+    const stale = await calculateDirectoryHash(dataDir, BASE_EXCLUDES, { workspaceRoot: dir });
     // Rewrite the config with the venv-inclusive hash as the stored state.
     const seeded = readConfig(dir) as unknown as Record<string, unknown>;
     seeded.publish_history = [{ timestamp: '2026-01-01T00:00:00.000Z', commit_sha: 'abc', published_by: 'test', status: 'success', content_state: { [STATE_KEY]: stale } }];
@@ -286,7 +286,7 @@ describe('X: pull with exclude_patterns through the CLI', () => {
     const run = await pull(dir);
     expect(run.status, run.stderr).toBe(0);
     const config = readConfig(dir);
-    const expected = await calculateDirectoryHash(dataDir, publishExcludePatterns(config));
+    const expected = await calculateDirectoryHash(dataDir, publishExcludePatterns(config), { workspaceRoot: dir });
     expect(expected).not.toBe(stale);
     expect(stateOf(config)[STATE_KEY]).toBe(expected);
 
@@ -327,7 +327,7 @@ describe('X: pull with exclude_patterns through the CLI', () => {
     const run = await pull(dir);
     expect(run.status, run.stderr).toBe(0);
     const config = readConfig(dir);
-    const expected = await calculateDirectoryHash(join(dir, 'lab-one', 'data'), publishExcludePatterns(config));
+    const expected = await calculateDirectoryHash(join(dir, 'lab-one', 'data'), publishExcludePatterns(config), { workspaceRoot: dir });
     expect(stateOf(config)[STATE_KEY]).toBe(expected);
     const part = config.assignments[0].parts[0];
     const planned = await detectChangedDirectories(

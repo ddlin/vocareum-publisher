@@ -764,7 +764,11 @@ export async function planPush(
           hash = partAction.dirHashes[dir];
         } else {
           try {
-            hash = await calculateDirectoryHash(localDirPath, effectiveExcludePatterns);
+            hash = await calculateDirectoryHash(localDirPath, effectiveExcludePatterns, {
+              workspaceRoot,
+              configPath: path.resolve(workspaceRoot, configPath),
+              assignmentPath: action.assignment.path,
+            });
           } catch (err) {
             throw new Error(
               `Cannot compute push preconditions: failed to hash directory "${dirKey}": ${err instanceof Error ? err.message : String(err)}`

@@ -186,7 +186,7 @@ function makeConfig(dirs: DirectoryType[], hist: PublishHistory | undefined, opt
 const key = (dir: string): string => path.join('lab1', 'part1', dir);
 
 async function localHash(dir: DirectoryType): Promise<string> {
-  return calculateDirectoryHash(path.join(root, key(dir)), publishExcludePatterns(makeConfig([], undefined)));
+  return calculateDirectoryHash(path.join(root, key(dir)), publishExcludePatterns(makeConfig([], undefined)), { workspaceRoot: root });
 }
 
 function remoteHash(dir: string): string {
@@ -280,7 +280,7 @@ describe('push execution: verified, refused and trusted directories', () => {
   it('S14 (execution): blocked scripts not uploaded (spy), run partial, part settings PUT sent', async () => {
     remote.scripts = { 'grade.sh': 'echo grade' };
     await writeFiles('lab1/part1', { 'scripts/run.sh': 'echo 1' });
-    const emptyHash = await calculateDirectoryHash(path.join(root, 'missing'), []);
+    const emptyHash = await calculateDirectoryHash(path.join(root, 'missing'), [], { workspaceRoot: root });
     const config = makeConfig(['scripts'], history({ [key('scripts')]: emptyHash }), { syncSettings: true, name: 'New name' });
     const run = await push(config);
 

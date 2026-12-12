@@ -157,8 +157,8 @@ describe('File System Utilities', () => {
       await fs.writeFile(path.join(tempDir, 'file1.txt'), 'content1');
       await fs.writeFile(path.join(tempDir, 'file2.txt'), 'content2');
 
-      const hash1 = await calculateDirectoryHash(tempDir);
-      const hash2 = await calculateDirectoryHash(tempDir);
+      const hash1 = await calculateDirectoryHash(tempDir, [], { workspaceRoot: tempDir });
+      const hash2 = await calculateDirectoryHash(tempDir, [], { workspaceRoot: tempDir });
 
       expect(hash1).toBe(hash2);
       expect(hash1).toHaveLength(64); // SHA256 hex
@@ -166,16 +166,16 @@ describe('File System Utilities', () => {
 
     it('should produce different hash for different content', async () => {
       await fs.writeFile(path.join(tempDir, 'file.txt'), 'content1');
-      const hash1 = await calculateDirectoryHash(tempDir);
+      const hash1 = await calculateDirectoryHash(tempDir, [], { workspaceRoot: tempDir });
 
       await fs.writeFile(path.join(tempDir, 'file.txt'), 'content2');
-      const hash2 = await calculateDirectoryHash(tempDir);
+      const hash2 = await calculateDirectoryHash(tempDir, [], { workspaceRoot: tempDir });
 
       expect(hash1).not.toBe(hash2);
     });
 
     it('should return consistent hash for empty directory', async () => {
-      const hash = await calculateDirectoryHash(tempDir);
+      const hash = await calculateDirectoryHash(tempDir, [], { workspaceRoot: tempDir });
       expect(hash).toBeDefined();
       expect(hash).toHaveLength(64);
     });
@@ -184,11 +184,11 @@ describe('File System Utilities', () => {
       await fs.writeFile(path.join(tempDir, 'file.txt'), 'content');
       await fs.writeFile(path.join(tempDir, 'file.tmp'), 'temp');
 
-      const hash1 = await calculateDirectoryHash(tempDir, ['*.tmp']);
+      const hash1 = await calculateDirectoryHash(tempDir, ['*.tmp'], { workspaceRoot: tempDir });
 
       // Remove .tmp file and hash again
       await fs.unlink(path.join(tempDir, 'file.tmp'));
-      const hash2 = await calculateDirectoryHash(tempDir);
+      const hash2 = await calculateDirectoryHash(tempDir, [], { workspaceRoot: tempDir });
 
       expect(hash1).toBe(hash2);
     });

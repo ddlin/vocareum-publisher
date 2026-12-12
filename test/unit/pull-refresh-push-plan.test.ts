@@ -126,7 +126,7 @@ describe('X6 cross-command: refresh pull, then push planning', () => {
     await put('asn1/data/venv/bin/python', 'PYTHON');
     mockDownloadContent.mockResolvedValue({ 'data/a.txt': Buffer.from('same') });
     // The stored hash predates the pattern: it includes the venv.
-    const stale = await calculateDirectoryHash(path.join(workspaceRoot, KEY), ['.gitkeep', '**/.gitkeep']);
+    const stale = await calculateDirectoryHash(path.join(workspaceRoot, KEY), ['.gitkeep', '**/.gitkeep'], { workspaceRoot });
     const config = makeConfig({ [KEY]: stale });
 
     const events = new CollectingEventSink();
@@ -146,7 +146,7 @@ describe('X6 cross-command: refresh pull, then push planning', () => {
     expect(update.mock.calls[0][0].assignments ?? []).toEqual([]);
     const entry = (written.publish_history as PublishHistory[])[0];
     expect(entry.status).toBe('success');
-    expect(entry.content_state[KEY]).toBe(await calculateDirectoryHash(path.join(workspaceRoot, KEY), publishExcludePatterns(written)));
+    expect(entry.content_state[KEY]).toBe(await calculateDirectoryHash(path.join(workspaceRoot, KEY), publishExcludePatterns(written), { workspaceRoot }));
 
     const { reconcile } = await vi.importActual<typeof import('../../src/core/reconciler')>('../../src/core/reconciler');
     const plan = await reconcile(written, {} as VocareumClient, entry, { workspaceRoot, events: new CollectingEventSink() });

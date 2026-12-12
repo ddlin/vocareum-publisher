@@ -325,7 +325,9 @@ async function gateUntrustedDirectories(args: {
     if (value === undefined || value === INCOMPLETE_PULL_MARKER) { continue; }
     if (isTrusted(value, sourceOf(args.history?.content_source, key), args.layout)) { continue; }
     await assertConfinedToWorkspace(args.baseDir, key);
-    const local = await calculateDirectoryHash(path.resolve(args.baseDir, key), args.excludePatterns);
+    const local = await calculateDirectoryHash(
+      path.resolve(args.baseDir, key), args.excludePatterns, { workspaceRoot: args.baseDir, assignmentPath: args.assignmentPath },
+    );
     args.localHashes.set(dir, local);
     if (!args.forceAll && local === value) { continue; }
     if (dir === 'asnlib' && await args.asnlibRefused()) { continue; }

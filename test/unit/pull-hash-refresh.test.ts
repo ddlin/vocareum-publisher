@@ -40,8 +40,8 @@ vi.mock('../../src/utils/files', async () => {
   const actual = await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files');
   return {
     ...actual,
-    calculateDirectoryHash: async (dir: string, excludes?: string[]): Promise<string> => {
-      const real = await actual.calculateDirectoryHash(dir, excludes);
+    calculateDirectoryHash: async (dir: string, excludes: string[], follow: FollowOptions): Promise<string> => {
+      const real = await actual.calculateDirectoryHash(dir, excludes, follow);
       hashHook.calls++;
       callLog.push(`hash:${dir}`);
       return hashHook.fn ? hashHook.fn(dir, hashHook.calls, real) : real;
@@ -59,6 +59,7 @@ import { NonInteractivePrompter } from '../../src/core/services/context';
 import type { PullContext } from '../../src/core/services/context';
 import type { LockedSession } from '../../src/core/session';
 import { calculateDirectoryHash } from '../../src/utils/files';
+import type { FollowOptions } from '../../src/utils/upload-tree';
 
 const canChmod = process.platform !== 'win32' && process.getuid?.() !== 0;
 const HASHING = ['.gitkeep', '**/.gitkeep', 'venv'];
@@ -173,8 +174,8 @@ async function setupVenv(): Promise<{ withVenv: string; withoutVenv: string }> {
   await put('asn1/data/venv/bin/python', 'PYTHON');
   mockDownloadContent.mockResolvedValue({ 'data/a.txt': Buffer.from('same') });
   const dir = abs('asn1/data');
-  const withVenv = await calculateDirectoryHash(dir, ['.gitkeep', '**/.gitkeep']);
-  const withoutVenv = await calculateDirectoryHash(dir, HASHING);
+  const withVenv = await calculateDirectoryHash(dir, ['.gitkeep', '**/.gitkeep'], { workspaceRoot });
+  const withoutVenv = await calculateDirectoryHash(dir, HASHING, { workspaceRoot });
   hashHook.calls = 0;
   callLog.length = 0;
   return { withVenv, withoutVenv };
@@ -279,8 +280,8 @@ describe('hash refresh: service', () => {
   it('directory removed between check and apply → no refresh, even when its checked hash is the empty digest', async () => {
     await put('asn1/data/venv/bin/python', 'PYTHON');
     mockDownloadContent.mockResolvedValue({});
-    const empty = await calculateDirectoryHash(abs('asn1/data'), HASHING);
-    expect(empty).toBe(await calculateDirectoryHash(abs('asn1/nowhere'), HASHING));
+    const empty = await calculateDirectoryHash(abs('asn1/data'), HASHING, { workspaceRoot });
+    expect(empty).toBe(await calculateDirectoryHash(abs('asn1/nowhere'), HASHING, { workspaceRoot }));
     const config = makeConfig({ state: { [KEY]: 'stale-hash-with-venv' } });
     const { inspection } = await inspect(config);
     expect(inspection.hashRefresh?.map((r) => r.hash)).toEqual([empty]);
@@ -464,7 +465,7 @@ describe('hash refresh: service', () => {
     const run = await inspectAndApply(makeConfig({ state: { [KEY]: withVenv } }), resolver('pull'));
     expect(run.result.contentPulled).toBe(1);
     expect(run.result.hashesRefreshed).toBe(0);
-    expect(storedState(run.update)?.[KEY]).toBe(await calculateDirectoryHash(abs('asn1/data'), HASHING));
+    expect(storedState(run.update)?.[KEY]).toBe(await calculateDirectoryHash(abs('asn1/data'), HASHING, { workspaceRoot }));
   });
 
   it('stillIncompleteDirectories behaviour unchanged', async () => {
