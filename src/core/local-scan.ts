@@ -29,7 +29,10 @@ import {
   type PublishHistory,
 } from '../types/config';
 import type { BlockedDirectory } from '../types/state';
-import { symlinkBlockedMessage, followedLinkMessage, followedLinkKey } from './symlink-diagnostics';
+import {
+  symlinkBlockedMessage, followedLinkMessage, followedLinkKey, followedLinkDedupKey,
+  symlinkFollowedData, symlinkBlockedData,
+} from './symlink-diagnostics';
 
 /**
  * Local content-sync status.
@@ -371,10 +374,12 @@ export async function scanLocalContent(
 
   const assignments: AssignmentScan[] = [];
   const diagnostics: ScanDiagnostic[] = [];
+  // One `symlink_followed` per (assignment, part, directory, path), as push (spec R5).
+  const seen = new Set<string>();
 
   for (const assignment of config.assignments) {
     assignments.push(
-      await scanAssignment(config, assignment, lastHistory, excludePatterns, baseDir, configPath, diagnostics)
+      await scanAssignment(config, assignment, lastHistory, excludePatterns, baseDir, configPath, diagnostics, seen)
     );
   }
 
@@ -445,6 +450,7 @@ async function scanAssignment(
   baseDir: string,
   configPath: string | undefined,
   diagnostics: ScanDiagnostic[],
+  seen: Set<string>,
 ): Promise<AssignmentScan> {
   const parts: PartScan[] = [];
   const hasHistory = lastHistory?.content_state !== undefined;
@@ -482,7 +488,7 @@ async function scanAssignment(
       directoryScans.push(
         await scanDirectory(
           assignment, part, directory, hasHistory ? lastHistory : undefined, excludePatterns, baseDir,
-          configPath, diagnostics,
+          configPath, diagnostics, seen,
         )
       );
     }
@@ -541,6 +547,7 @@ async function scanDirectory(
   baseDir: string,
   configPath: string | undefined,
   diagnostics: ScanDiagnostic[],
+  seen: Set<string>,
 ): Promise<DirectoryScan> {
   const relPath = path.join(assignment.path, part.path, directory);
   const absPath = path.resolve(baseDir, relPath);
@@ -563,13 +570,15 @@ async function scanDirectory(
       assignment.path, part.path, [directory], lastHistory, false, excludePatterns, baseDir,
       undefined, undefined, configPath,
     );
-    const partPath = part.path.replace(/\\/g, '/');
     for (const link of followed[directory] ?? []) {
+      const key = followedLinkDedupKey(assignment.name, part.path, directory, link.path);
+      if (seen.has(key)) { continue; }
+      seen.add(key);
       diagnostics.push({
         code: 'symlink_followed',
         level: 'warn',
         message: followedLinkMessage(followedLinkKey(relPath, link.path), link.target),
-        data: { assignment: assignment.name, part: partPath, directory, path: link.path, target: link.target },
+        data: symlinkFollowedData(assignment.name, part.path, directory, link),
       });
     }
     // A directory an incomplete pull left behind, or a refused link, is
@@ -581,7 +590,7 @@ async function scanDirectory(
         code: 'directory_blocked',
         level: 'error',
         message: symlinkBlockedMessage(relPath, block.detail),
-        data: { part_id: part.part_id, directory: block.dir, reason: 'symlink', detail: block.detail ?? '' },
+        data: symlinkBlockedData(part.part_id, block.dir, block.detail),
       });
     }
     if (blockedDirs.length > 0) {

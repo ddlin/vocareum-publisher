@@ -62,3 +62,28 @@ export function followedLinkKey(dirKey: string, linkPath: string): string {
 export function followedLinkMessage(linkKey: string, target: string): string {
   return `Following the symlink ${linkKey}: Vocareum will receive a copy of \`${target}\`, not a link.`;
 }
+
+/** The part path as diagnostics name it: forward slashes. */
+export function normalizedPartPath(partPath: string): string {
+  return partPath.replace(/\\/g, '/');
+}
+
+/** The de-duplication key for one `symlink_followed`: one warning per key per run (spec R5). */
+export function followedLinkDedupKey(assignmentName: string, partPath: string, dir: string, linkPath: string): string {
+  return `${assignmentName}\0${normalizedPartPath(partPath)}\0${dir}\0${linkPath}`;
+}
+
+/** The `symlink_followed` data for one followed link. */
+export function symlinkFollowedData(
+  assignmentName: string,
+  partPath: string,
+  dir: string,
+  link: { path: string; target: string },
+): Record<string, unknown> {
+  return { assignment: assignmentName, part: normalizedPartPath(partPath), directory: dir, path: link.path, target: link.target };
+}
+
+/** The `directory_blocked` data for a `symlink` refusal. */
+export function symlinkBlockedData(partId: string | null, dir: string, detail: string | undefined): Record<string, unknown> {
+  return { part_id: partId, directory: dir, reason: 'symlink', detail: detail ?? '' };
+}

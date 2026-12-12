@@ -654,6 +654,13 @@ describe('scanLocalContent: symlink diagnostics (#34, S13)', () => {
     });
   }
 
+  it('one symlink_followed per (assignment, part, directory, path), even for two parts sharing a path', async () => {
+    const cfg = config(true, ['startercode']);
+    cfg.assignments[0].parts.push({ ...cfg.assignments[0].parts[0], part_id: 'part-2' });
+    const result = await scanLocalContent(cfg, root, path.join(root, 'vocareum.yaml'));
+    expect(result.diagnostics.filter((d) => d.code === 'symlink_followed')).toHaveLength(1);
+  });
+
   it('a part path linked outside the workspace errors each directory with outside: ., not the part as a whole', async () => {
     await fs.rm(path.join(root, 'lab1', 'part1'), { recursive: true });
     await fs.mkdir(path.join(outside, 'startercode'), { recursive: true });

@@ -47,7 +47,10 @@ import {
 } from '../local-scan';
 import { readFile as readTextFile, hashFileMap } from '../../utils/files';
 import { readUploadTree, SymlinkRefusedError, type FollowOptions } from '../../utils/upload-tree';
-import { symlinkBlockedMessage, followedLinkMessage, followedLinkKey } from '../symlink-diagnostics';
+import {
+  symlinkBlockedMessage, followedLinkMessage, followedLinkKey, followedLinkDedupKey,
+  symlinkFollowedData, symlinkBlockedData,
+} from '../symlink-diagnostics';
 import { copyAssignment, getAssignment, updateAssignment } from '../../api/assignments';
 import { updateCourse } from '../../api/courses';
 import { getPart, updatePart } from '../../api/parts';
@@ -440,10 +443,10 @@ function replaceHiddenPrompt(target: HiddenReplaceTarget): string {
  * the plan's block pass and from the after-creation guard (spec U6, U7).
  */
 function directoryBlockedData(partId: string, block: BlockedDirectory): Record<string, unknown> {
+  if (block.reason === 'symlink') { return symlinkBlockedData(partId, block.dir, block.detail); }
   return {
     part_id: partId, directory: block.dir, reason: block.reason,
     ...(block.reason === 'hidden-files' ? { paths: block.paths ?? [], count: block.count ?? 0 } : {}),
-    ...(block.reason === 'symlink' ? { detail: block.detail ?? '' } : {}),
     // FW5's planned-empty case carries no detail; the hash mismatch does.
     ...(block.reason === 'changed-since-plan' && block.detail !== undefined ? { detail: block.detail } : {}),
   };
@@ -460,11 +463,10 @@ function emitFollowedLinks(
   events: EventSink,
   seen: Set<string>,
 ): void {
-  const partPath = partAction.part.path.replace(/\\/g, '/');
   const byDir = partAction.followedLinks ?? {};
   for (const dir of Object.keys(byDir).sort() as DirectoryType[]) {
     for (const link of byDir[dir] ?? []) {
-      const dedupKey = `${assignment.name}\0${partPath}\0${dir}\0${link.path}`;
+      const dedupKey = followedLinkDedupKey(assignment.name, partAction.part.path, dir, link.path);
       if (seen.has(dedupKey)) { continue; }
       seen.add(dedupKey);
       const dirKey = path.join(assignment.path, partAction.part.path, dir);
@@ -473,7 +475,7 @@ function emitFollowedLinks(
         level: 'warn',
         code: 'symlink_followed',
         message: followedLinkMessage(linkKey, link.target),
-        data: { assignment: assignment.name, part: partPath, directory: dir, path: link.path, target: link.target },
+        data: symlinkFollowedData(assignment.name, partAction.part.path, dir, link),
       });
     }
   }
