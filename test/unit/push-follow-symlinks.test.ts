@@ -26,7 +26,7 @@ import type { ServiceEvent } from '../../src/core/services/event-sink';
 import type { PushPlan, PushRequest } from '../../src/core/services/types';
 import type { PublishResult } from '../../src/types/state';
 import type { LockedSession } from '../../src/core/session';
-import type { SymlinkRefusalCase } from '../../src/utils/upload-tree';
+import { DEFAULT_FOLLOW_LIMITS, type SymlinkRefusalCase } from '../../src/utils/upload-tree';
 import { NonInteractivePrompter } from '../../src/core/services/context';
 import { planPush, executePush, blockedDirectoryMessage } from '../../src/core/services/push-service';
 import { listFiles } from '../../src/api/content';
@@ -1001,7 +1001,7 @@ describe('final review I1: a part created in this run never keeps a retained has
 describe('pull trust round trip (S11)', () => {
   const ZIP = { enabled: true, timeoutMs: 600_000 };
 
-  async function pull(config: Config, remote: Record<string, string>): Promise<{
+  async function pull(config: Config, remote: Record<string, string>, managed: string[] = []): Promise<{
     warnings: Array<Record<string, unknown>>;
     entry: PublishHistory | undefined;
     result: Awaited<ReturnType<typeof applyPull>>;
@@ -1009,7 +1009,11 @@ describe('pull trust round trip (S11)', () => {
     drift: Awaited<ReturnType<typeof detectContentDrift>>;
     infos: string[];
   }> {
-    m.downloadContent.mockResolvedValueOnce(Object.fromEntries(Object.entries(remote).map(([k, v]) => [k, Buffer.from(v)])));
+    m.downloadContent.mockImplementationOnce(async (...args: unknown[]) => {
+      const opts = args[7] as { managedLinks?: string[] } | undefined;
+      opts?.managedLinks?.push(...managed);
+      return Object.fromEntries(Object.entries(remote).map(([k, v]) => [k, Buffer.from(v)]));
+    });
     const warnings: Array<Record<string, unknown>> = [];
     const refreshes: HashRefresh[] = [];
     const configPath = path.join(root, 'vocareum.yaml');
@@ -1205,6 +1209,96 @@ describe('pull trust round trip (S11)', () => {
     const after = await fs.stat(path.join(root, 'shared/data/a.csv'));
     expect(await fs.readFile(path.join(root, 'shared/data/a.csv'), 'utf8')).toBe('x,y');
     expect(after.mtimeMs).toBe(before.mtimeMs);
+  });
+
+  it('managed link: a local lib/publicdata linked out of the part keeps trust on an unchanged pull; after a local edit push proceeds (real verification)', async () => {
+    const dirs: DirectoryType[] = ['lib'];
+    await writeFiles('lab1/part1', { 'lib/a.py': '1' });
+    await writeFiles('shared/publicdata', { 'a.csv': 'x,y' });
+    await link('../../../shared/publicdata', 'lab1/part1/lib/publicdata');
+    const pushed = history({ [key('lib')]: await localHash('lib') });
+
+    for (let i = 0; i < 2; i++) {
+      const unchanged = await pull(makeConfig(pushed, { dirs }), { 'lib/a.py': '1' }, ['lib/publicdata']);
+      expect(unchanged.result.sourcesDropped ?? 0).toBe(0);
+      expect(unchanged.drift.flatMap((d) => d.partsDrift.flatMap((p) => p.trustDrops ?? []))).toEqual([]);
+      expect(unchanged.warnings.filter((w) => w.code === 'symlink_skipped')).toEqual([]);
+      if (unchanged.entry !== undefined) { expect(unchanged.entry.content_source?.[key('lib')]).toBe('push'); }
+    }
+
+    // Trust kept: the push that uploads the edit does not need Vocareum's
+    // copy to match (push-service binds the real verifyDirectory).
+    await writeFiles('lab1/part1', { 'lib/a.py': '2' });
+    const run = await push(makeConfig(pushed, { dirs }));
+    expect(blockedData(run.events)).toEqual([]);
+    expect(uploads).toHaveLength(1);
+    expect(Object.keys(uploads[0].files).sort()).toEqual(['a.py', 'publicdata/a.csv']);
+
+    // Had trust been dropped, the real verification could never match: Vocareum
+    // cannot return the files under its managed link.
+    uploads = [];
+    m.downloadContent.mockImplementation(async (...args: unknown[]) => {
+      (args[7] as { managedLinks?: string[] } | undefined)?.managedLinks?.push('lib/publicdata');
+      return { 'lib/a.py': Buffer.from('1') };
+    });
+    const untrusted = { ...pushed, content_source: undefined } as PublishHistory;
+    const gated = await push(makeConfig(untrusted, { dirs }));
+    expect(blockedData(gated.events)).toEqual([expect.objectContaining({ directory: 'lib', reason: 'layout-unverified' })]);
+    expect(uploads).toEqual([]);
+  });
+
+  it('managed link: a synced lib linked out of the part with publicdata inside keeps trust on an unchanged pull', async () => {
+    const dirs: DirectoryType[] = ['lib'];
+    await writeFiles('shared/lib', { 'a.py': '1', 'publicdata/a.csv': 'x,y' });
+    await fs.mkdir(path.join(root, 'lab1/part1'), { recursive: true });
+    await link('../../shared/lib', 'lab1/part1/lib');
+    const pushed = history({ [key('lib')]: await localHash('lib') });
+    const unchanged = await pull(makeConfig(pushed, { dirs }), { 'lib/a.py': '1' }, ['lib/publicdata']);
+    expect(unchanged.result.sourcesDropped ?? 0).toBe(0);
+    expect(unchanged.drift.flatMap((d) => d.partsDrift.flatMap((p) => p.trustDrops ?? []))).toEqual([]);
+  });
+
+  it('budget before reads: an escaping directory over the link budget is not compared and its files are not read', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    const pushed = await dirLinkLeavingPart();
+    const saved = DEFAULT_FOLLOW_LIMITS.maxBytes;
+    DEFAULT_FOLLOW_LIMITS.maxBytes = 1;
+    const readFile = vi.spyOn(fs, 'readFile');
+    try {
+      const target = path.join(root, 'shared/data/a.csv');
+      const first = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1', 'startercode/data/a.csv': 'x,y' });
+      expect(readFile.mock.calls.map(([f]) => String(f))).not.toContain(target);
+      expect(first.warnings).toContainEqual(expect.objectContaining({
+        code: 'symlink_skipped', data: expect.objectContaining({ path: 'startercode/data/a.csv', reason: 'escapes_part' }),
+      }));
+      expect(first.entry?.content_source?.[key('startercode')]).toBeUndefined();
+      // Control: within the budget the same comparison does read the file.
+      DEFAULT_FOLLOW_LIMITS.maxBytes = saved;
+      readFile.mockClear();
+      await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1', 'startercode/data/a.csv': 'x,y' });
+      expect(readFile.mock.calls.map(([f]) => String(f))).toContain(target);
+    } finally {
+      readFile.mockRestore();
+      DEFAULT_FOLLOW_LIMITS.maxBytes = saved;
+    }
+  });
+
+  it.skipIf(process.getuid?.() === 0)('unreadable escaping listing: EACCES is reported as unreadable and drops trust, the drift check does not throw', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    const pushed = await dirLinkLeavingPart();
+    await writeFiles('shared/data/sub', { 'b.csv': 'b' });
+    pushed.content_state[key('startercode')] = await localHash('startercode');
+    const locked = path.join(root, 'shared/data/sub');
+    await fs.chmod(locked, 0o000);
+    try {
+      const first = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1', 'startercode/data/a.csv': 'x,y' });
+      expect(first.warnings).not.toContainEqual(expect.objectContaining({ code: 'content_drift_skipped' }));
+      expect(first.drift).toHaveLength(1);
+      expect(first.drift[0].partsDrift[0].unsyncedSkips).toContainEqual(expect.objectContaining({ reason: 'unreadable' }));
+      expect(first.entry?.content_source?.[key('startercode')]).toBeUndefined();
+    } finally {
+      await fs.chmod(locked, 0o755);
+    }
   });
 
   it('D8: a synced directory linked out of the part: equal → compared; Vocareum edit → trust dropped, never written', async () => {

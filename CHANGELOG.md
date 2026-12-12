@@ -67,7 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a link (or a file link leaving the part) that Vocareum no longer has, is
   skipped (`escapes_part`) and drops the directory's `content_source`, so the
   next push that uploads the directory verifies Vocareum's copy first instead
-  of overwriting the edit or restoring the deleted file.
+  of overwriting the edit or restoring the deleted file. Pull lists what the
+  link brings in by push's rules before reading any of it. Files under a
+  Vocareum-managed link (`lib/publicdata`) are not compared and keep trust.
 - Help text for `pull --non-interactive` no longer says it makes no changes: it
   can still refresh stored hashes and drop content trust in `vocareum.yaml`.
 

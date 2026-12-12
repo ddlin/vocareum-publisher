@@ -8,7 +8,7 @@
  */
 
 import * as path from 'path';
-import type { Dirent } from 'fs';
+import { promises as fsPromises, type Dirent } from 'fs';
 import {
   assertConfinedToWorkspace,
   INCOMPLETE_PULL_MARKER,
@@ -32,7 +32,7 @@ import {
   readDirectory,
   compileExcludedPathMatcher,
 } from '../../utils/files';
-import { listUploadTree, resolveFollowableLink, SymlinkRefusedError, type FollowOptions, type UploadTreeListing } from '../../utils/upload-tree';
+import { listUploadTree, resolveFollowableLink, SymlinkRefusedError, type FollowOptions, type UploadTreeEntry } from '../../utils/upload-tree';
 import { hasDotSegment } from '../../utils/dot-paths';
 import { isPathConfinedToBase, resolvesToHiddenTarget } from '../../utils/path-security';
 import { getCommitSha, getGitUserName } from '../../utils/git';
@@ -1730,15 +1730,52 @@ export async function detectContentDrift(
           dropTrust(remotePath);
         };
 
+        const shadowedByLink = new Set<string>();
+        // D8: what a path leaving the part brings in, listed read-only by the
+        // push walker (R1, dot entries, budget) once per synced directory,
+        // before any of its bytes are read: only admitted keys are compared.
+        // Undefined: refused, or unreadable (reported once, trust dropped).
+        const escapeListings = new Map<DirectoryType, Map<string, UploadTreeEntry> | undefined>();
+        const escapeListing = async (dir: DirectoryType): Promise<Map<string, UploadTreeEntry> | undefined> => {
+          if (escapeListings.has(dir)) { return escapeListings.get(dir); }
+          let admitted: Map<string, UploadTreeEntry> | undefined;
+          try {
+            const listing = await listUploadTree(path.join(localBaseAbs, dir), hashingExcludes, follow);
+            if (listing.refusal === undefined) { admitted = new Map(listing.entries.map((e) => [e.key, e])); }
+          } catch {
+            // Reported like an unreadable local directory: not compared, so
+            // the check is incomplete, and trust in Vocareum's copy goes.
+            warnFn(`Could not read local "${dir}" through a symlink in content drift check for "${assignment.name}"; it was not compared`);
+            skipped?.push({ assignmentName: assignment.name, reason: `could not read local ${dir} through a symlink; it was not compared` });
+            omittedDirs.add(dir);
+            unsyncedSkips.push({ path: dir, reason: 'unreadable', remote: false });
+            dropTrust(dir);
+          }
+          escapeListings.set(dir, admitted);
+          return admitted;
+        };
+        /** Whether an admitted entry's bytes equal Vocareum's. Read-only; any doubt is false. */
+        const admittedEqualsRemote = async (entry: UploadTreeEntry, remote: Buffer | string): Promise<boolean> => {
+          try {
+            const local = await fsPromises.readFile(entry.absPath);
+            return local.equals(Buffer.isBuffer(remote) ? remote : Buffer.from(remote));
+          } catch {
+            return false;
+          }
+        };
+
         for (const [remotePath, remoteContent] of Object.entries(remoteFiles)) {
           validatePath(localBaseAbs, remotePath);
           const localPath = path.join(localBaseAbs, remotePath);
           if (baseExists) {
             if (!await isPathConfinedToBase(localBaseAbs, localPath)) {
               // A path that leaves the part through a link, a file link (R9)
-              // or a directory link (D8), is compared read-only, bounded by
-              // R1. Equal bytes count as compared; it is never written.
-              if (await followedPathEqualsRemote(localPath, remoteContent, follow)) {
+              // or a directory link (D8), is compared read-only, and only when
+              // the bounded walk admits it (R1, dot entries, budget). Equal
+              // bytes count as compared; it is never written.
+              const escDir = remotePath.split('/')[0] as DirectoryType;
+              const entry = (await escapeListing(escDir))?.get(remotePath.slice(escDir.length + 1));
+              if (entry !== undefined && await admittedEqualsRemote(entry, remoteContent)) {
                 equalEscapingLinks.add(remotePath);
                 continue;
               }
@@ -1810,33 +1847,29 @@ export async function detectContentDrift(
           }
         }
 
-        const shadowedByLink = new Set<string>();
         // Directories whose local side was not fully read: never refreshed.
         const unproven = new Set<DirectoryType>();
-        // D8: what a path leaving the part brings in, listed read-only by the
-        // push walker (R1, dot entries, budget), once per synced directory.
-        const escapeListings = new Map<DirectoryType, UploadTreeListing>();
         /**
          * Whether everything a part-relative path that leaves the part brings
          * in was compared equal with Vocareum: every local file under it has
          * a remote file the remote loop found equal, and every remote file
          * under it was found equal. A local file missing on Vocareum, or a
-         * path the walker refuses, is not. Read-only: nothing is written or
-         * deleted through the link (D4).
+         * path the walker refuses, is not. A local file under a
+         * Vocareum-managed link (`lib/publicdata`) cannot be read remotely,
+         * so it is shadowed, as in the in-part walk, not missing. Read-only:
+         * nothing is written or deleted through the link (D4).
          */
         const escapeComparedEqual = async (dir: DirectoryType, partKey: string): Promise<boolean> => {
-          let listing = escapeListings.get(dir);
-          if (listing === undefined) {
-            listing = await listUploadTree(path.join(localBaseAbs, dir), hashingExcludes, follow);
-            escapeListings.set(dir, listing);
-          }
-          if (listing.refusal !== undefined) { return false; }
+          const admitted = await escapeListing(dir);
+          if (admitted === undefined) { return false; }
           const prefix = partKey === dir ? '' : partKey.slice(dir.length + 1);
           const under = (k: string): boolean => prefix === '' || k === prefix || k.startsWith(`${prefix}/`);
           let equal = true;
-          for (const entry of listing.entries) {
-            if (!under(entry.key)) { continue; }
-            const remoteKey = `${dir}/${entry.key}`;
+          for (const key of admitted.keys()) {
+            if (!under(key)) { continue; }
+            const remoteKey = `${dir}/${key}`;
+            const managed = managedLinkCovering(remoteKey, managedLinks);
+            if (managed !== undefined) { shadowedByLink.add(managed); continue; }
             if (!equalEscapingLinks.has(remoteKey)) { equal = false; }
           }
           const remoteBase = prefix === '' ? dir : `${dir}/${prefix}`;
@@ -1875,6 +1908,10 @@ export async function detectContentDrift(
           // deleted through the link.
           const stillEscaped: string[] = [];
           for (const escapedKey of walked.escaped) {
+            // Vocareum's side of a managed link cannot be read: shadowed, as
+            // the in-part walk treats it, not a difference.
+            const managed = managedLinkCovering(escapedKey, managedLinks);
+            if (managed !== undefined) { shadowedByLink.add(managed); continue; }
             if (equalEscapingLinks.has(escapedKey) || await escapeComparedEqual(dir, escapedKey)) { continue; }
             stillEscaped.push(escapedKey);
             dropTrust(escapedKey);
