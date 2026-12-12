@@ -29,7 +29,7 @@ const SYMLINK_REFUSALS: Record<SymlinkRefusalCase, { what: string; fix: string }
   'not-a-directory': { what: 'is a synced directory that links to a file', fix: 'fix or remove the link' },
   'too-large': {
     what: 'brings in too much through links',
-    fix: 'the links reach more than 20,000 files or 2 GiB; exclude part of the linked tree',
+    fix: 'the links reach more than 20,000 files, more than 20,000 directories, or 2 GiB; exclude part of the linked tree',
   },
 };
 

@@ -40,7 +40,7 @@ export interface UploadTreeEntry { key: string; absPath: string }
 /** A walk's result. With a refusal, the entries are partial and must not be used. */
 export interface UploadTreeListing { entries: UploadTreeEntry[]; followed: FollowedLink[]; refusal?: SymlinkRefusal }
 
-/** Spec R3: more than 20,000 files or 2 GiB through links refuses the directory. */
+/** Spec R3: more than 20,000 files (or directories) or 2 GiB through links refuses the directory. */
 export const DEFAULT_FOLLOW_LIMITS: { maxFiles: number; maxBytes: number } = { maxFiles: 20_000, maxBytes: 2 ** 31 };
 
 /** Thrown by hashing callers that cannot carry a refusal in their return value. */

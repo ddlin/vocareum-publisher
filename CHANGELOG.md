@@ -33,13 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synced directory that is itself a link or sits under a linked part or
   assignment path. Such a directory used to upload its target's dot files
   (`.env`, `.git/`) as its own; a dot-named entry now refuses it (`dot-key`)
-  until an `exclude_patterns` entry names it, and the 20,000-file / 2 GiB link
-  budget applies to it.
+  until an `exclude_patterns` entry names it, and the link budget
+  (`too-large`) applies to it.
 - **Push refuses a directory when a link cannot be followed safely**:
   `directory_blocked`, reason `symlink`, with the case and link path in `detail`
   (outside the workspace, dot-named target, the config file, a dot-named path
   brought in through a link, broken, loop, not a file or directory, a synced
-  directory linked to a file, or more than 20,000 files / 2 GiB through links).
+  directory linked to a file, or more than 20,000 files, 20,000 directories
+  or 2 GiB through links).
   Nothing in that directory is uploaded. `status --json` reports the same
   refusals and marks the directory `error`.
 - **Files changed after the plan was shown are refused.** Push walks each

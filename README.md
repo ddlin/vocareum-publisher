@@ -451,12 +451,12 @@ Push refuses the whole directory (`directory_blocked`, reason `symlink`; the run
 | `loop` | The link loops, or points at a directory that holds the one being walked (`up -> .`, a cycle through sibling folders) | Fix or remove it |
 | `not-a-file` | The link ends at something that is neither a file nor a directory | Fix or remove it |
 | `not-a-directory` | A synced directory is a link to a file | Fix or remove it |
-| `too-large` | The links in one synced directory bring in more than 20,000 files or 2 GiB | Exclude part of the linked tree |
+| `too-large` | The links in one synced directory bring in more than 20,000 files, more than 20,000 directories, or 2 GiB | Exclude part of the linked tree |
 
 Other rules:
 
 - **`exclude_patterns` match the link's path, not its target.** An excluded link is not followed and not reported. A pattern written for a target path does not protect that target from a link somewhere else. Use `exclude_patterns` on the link path.
-- **A synced directory that is itself a link** (`startercode -> ../shared/sc`) is checked the same way: its target must be inside the workspace, not dot-named, not `vocareum.yaml`, a directory, and not broken or looping. Its contents count as brought in by that link: a dot-named file or folder in it refuses the directory (`dot-key`) until an `exclude_patterns` entry names it, `vocareum.yaml` is refused (`config-file`), and the 20,000-file / 2 GiB budget applies. Links inside it follow the rules above. The same holds for a synced directory under a linked part or assignment path.
+- **A synced directory that is itself a link** (`startercode -> ../shared/sc`) is checked the same way: its target must be inside the workspace, not dot-named, not `vocareum.yaml`, a directory, and not broken or looping. Its contents count as brought in by that link: a dot-named file or folder in it refuses the directory (`dot-key`) until an `exclude_patterns` entry names it, `vocareum.yaml` is refused (`config-file`), and the link budget (`too-large`) applies. Links inside it follow the rules above. The same holds for a synced directory under a linked part or assignment path.
 - **A part path that leaves the workspace through a link** refuses each synced directory under it (`symlink`, case `outside`). A part path written with `../` in `vocareum.yaml` is still an error for the whole assignment.
 - **Files changed after the plan was shown.** Push walks each directory again just before it uploads. If the files, or the bytes a link points to, changed since the plan, it refuses that directory (`changed-since-plan`) and asks you to run `vocgit push` again. A link retargeted outside the workspace in that time is refused as `symlink`.
 - **`--sync-deletes`** follows links too, so the remote copy of a followed link is never planned for deletion.

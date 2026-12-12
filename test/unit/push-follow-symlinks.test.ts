@@ -711,7 +711,7 @@ describe('blockedDirectoryMessage for symlink refusals', () => {
     loop: 'fix or remove the link',
     'not-a-file': 'fix or remove the link',
     'not-a-directory': 'fix or remove the link',
-    'too-large': 'the links reach more than 20,000 files or 2 GiB; exclude part of the linked tree',
+    'too-large': 'the links reach more than 20,000 files, more than 20,000 directories, or 2 GiB; exclude part of the linked tree',
   };
   for (const [refusalCase, fix] of Object.entries(fixes)) {
     it(`${refusalCase}: names the link path and says how to fix it`, () => {
