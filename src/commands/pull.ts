@@ -170,7 +170,8 @@ export function pullResultToOutcome(
     applied.imported + applied.excluded + applied.removed +
     applied.reset + applied.settingsPulled + applied.contentPulled +
     // A refresh rewrites vocareum.yaml: the run is not a no-op (spec rule 6).
-    applied.hashesRefreshed;
+    // So does a dropped source (#34 D6).
+    applied.hashesRefreshed + applied.sourcesDropped;
 
   if (state.failures > 0) { return { result: 'partial', category: 'partial' }; }
   if (state.hasFindings) { return { result: 'reported', category: 'findings' }; }
@@ -190,6 +191,7 @@ const EMPTY_PULL_RESULT: PullResult = {
   directoriesNotRead: 0,
   importsFailed: 0,
   hashesRefreshed: 0,
+  sourcesDropped: 0,
   filesNotWritten: 0,
   directoriesNotSynced: 0,
 };
@@ -463,6 +465,9 @@ async function pullCommandLocked(ctx: WorkspaceContext, options: PullOptions): P
         logger.plain(`  Skipped:         ${pullResult.skipped}`);
         if (pullResult.hashesRefreshed > 0) {
           logger.plain(`  Hashes refreshed: ${pullResult.hashesRefreshed}`);
+        }
+        if (pullResult.sourcesDropped > 0) {
+          logger.plain(`  Sources dropped: ${pullResult.sourcesDropped}`);
         }
         if (pullResult.importsFailed > 0) {
           logger.plain(`  Import failed:   ${pullResult.importsFailed}`);

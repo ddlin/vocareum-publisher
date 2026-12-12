@@ -540,6 +540,7 @@ describe('hash refresh: command projection', () => {
     const applied: PullResult = {
       imported: 0, excluded: 0, skipped: 0, removed: 0, reset: 0, settingsPulled: 0, contentPulled: 0,
       filesNotDownloaded: 0, filesNotWritten: 0, directoriesNotRead: 0, importsFailed: 0, hashesRefreshed: 1,
+      directoriesNotSynced: 0, sourcesDropped: 0,
     };
     expect(pullResultToOutcome(applied, { hasFindings: false, failures: 0 }))
       .toEqual({ result: 'applied', category: undefined });

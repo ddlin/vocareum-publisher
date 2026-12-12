@@ -563,6 +563,8 @@ export interface PullResult {
   importsFailed: number;
   /** Directories whose stored hash was refreshed (no files written). */
   hashesRefreshed: number;
+  /** Directories whose stored `content_source` a skipped file link dropped (#34 D6). */
+  sourcesDropped: number;
   /** Files (import) and paths (content-drift apply) not written because of a
    *  symlink: one resolving into a dot-named path (P2), or, in a directory with
    *  other changes pulled, one escaping the part or differing from the remote
@@ -1682,6 +1684,10 @@ export async function detectContentDrift(
         // Directories whose trust a skipped file link drops (#34 D6). Only
         // keys with a stored source: dropping none changes nothing.
         const trustDrops = new Set<string>();
+        // Remote paths whose local file link leaves the part but follows by
+        // R1 to Vocareum's bytes (#34 R9): compared and equal, so the local
+        // walk must not count them as escaped either.
+        const equalEscapingLinks = new Set<string>();
         const follow: FollowOptions = {
           workspaceRoot, assignmentPath: assignment.path, ...(configPath !== undefined ? { configPath } : {}),
         };
@@ -1702,6 +1708,15 @@ export async function detectContentDrift(
           const localPath = path.join(localBaseAbs, remotePath);
           if (baseExists) {
             if (!await isPathConfinedToBase(localBaseAbs, localPath)) {
+              // R9 covers every file link at a remote file's path, so one into
+              // a shared folder elsewhere in the workspace is compared too.
+              // Only the link itself may leave the part: a path that escapes
+              // through a directory link stays as today (D4). Never written.
+              if (await isPathConfinedToBase(localBaseAbs, path.dirname(localPath)) &&
+                  await linkedFileEqualsRemote(localPath, remoteContent, follow)) {
+                equalEscapingLinks.add(remotePath);
+                continue;
+              }
               // A single escaping symlink must not abort drift detection for the
               // whole assignment — skip just this file so the rest of the part
               // (including locally-deleted directories that need restoring) is
@@ -1790,6 +1805,9 @@ export async function detectContentDrift(
           }
 
           const walked = await walkLocalDirectory(localBaseAbs, dir, isLocalExcluded, onLocalExcluded);
+          // An escaping file link the remote-file loop compared equal is a
+          // compared file, not an escape.
+          walked.escaped = walked.escaped.filter((key) => !equalEscapingLinks.has(key));
           if (walked.escaped.length > 0 || walked.errors.length > 0 || walked.unresolved.length > 0) {
             unproven.add(dir);
           }
@@ -2053,6 +2071,7 @@ export async function applyPull(
     directoriesNotRead: 0,
     importsFailed: 0,
     hashesRefreshed: 0,
+    sourcesDropped: 0,
     filesNotWritten: 0,
     directoriesNotSynced: 0,
   };
@@ -2555,6 +2574,7 @@ export async function applyPull(
         sourceWrites.set(key, null);
         if (Object.hasOwn(previousSources, key)) {
           trustDropped = true;
+          result.sourcesDropped++;
           events.emit({
             level: 'info',
             message: `${key}/: a linked file in it was not compared equal to Vocareum's copy; its next push checks Vocareum's copy first`,
