@@ -13,6 +13,7 @@ import type { Dirent, Stats } from 'fs';
 import * as path from 'path';
 import { combineFileHashes, compileExcludeMatchers, hashFileStream } from './files';
 import { hasDotSegment } from './dot-paths';
+import { deepestExistingRealpath } from './path-security';
 
 /** Why a directory was refused because of a link (spec R3). */
 export type SymlinkRefusalCase = 'broken' | 'loop' | 'outside' | 'dot-target' | 'config-file'
@@ -254,7 +255,15 @@ async function resolveRoot(dirAbs: string, env: Env, followed: FollowedLink[]): 
     lstat = await fs.lstat(rootAbs);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') { return undefined; }
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      // Missing is empty, unless it would sit under a linked assignment or
+      // part path that resolves out of the workspace: then it is refused like
+      // its present siblings, so the whole part is judged alike (spec R1).
+      if (!isInside(env.wsReal, await deepestExistingRealpath(rootAbs))) {
+        throw new SymlinkRefusedError({ case: 'outside', path: '.' });
+      }
+      return undefined;
+    }
     throw error;
   }
   // Where the directory would really be if no link were involved. The root

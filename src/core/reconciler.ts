@@ -8,7 +8,7 @@ import * as path from 'path';
 import type { Config, PublishHistory, Part, Assignment, DirectoryType } from '../types/config';
 import { normalizeSubmissionFilters } from '../types/config';
 import {
-  assertConfinedToWorkspace, detectChangedDirectories, directoriesForPart, publishExcludePatterns, symlinkBlock,
+  assertLexicallyInWorkspace, detectChangedDirectories, directoriesForPart, publishExcludePatterns, symlinkBlock,
   INCOMPLETE_PULL_MARKER, type WalkedHash,
 } from './local-scan';
 import type { VocareumAssignmentResponse, VocareumPartResponse, RubricSyncPlan, RemoteRubric } from '../types/api';
@@ -323,9 +323,10 @@ async function gateUntrustedDirectories(args: {
   };
   const state = args.history?.content_state;
   if (state === undefined) { return refused; }
-  // The part path is confined here as change detection confines it; each
-  // synced directory is then judged by its own walk (spec R1).
-  await assertConfinedToWorkspace(args.baseDir, path.join(args.assignmentPath, args.partPath));
+  // The part path is checked lexically, as change detection checks it; each
+  // synced directory is then judged by its own walk (spec R1), so a linked
+  // part path out of the workspace refuses per directory.
+  assertLexicallyInWorkspace(args.baseDir, path.join(args.assignmentPath, args.partPath));
   const workspaceRoot = path.resolve(args.baseDir);
   const follow: FollowOptions = {
     workspaceRoot,
@@ -935,8 +936,26 @@ export async function reconcile(
         assignmentReason = `Part mapping failed: ${message}`;
       }
     } else if (assignmentActionType === 'create') {
-      // For creation, we mark all parts as needing creation/upload
+      // A part path that escapes lexically is a config error for the whole
+      // assignment, as on update; one that escapes through a symlink is
+      // refused per directory by the walk below (spec R1).
+      const createRoot = options.workspaceRoot ?? process.cwd();
+      let escapeMessage: string | undefined;
       for (const part of configAssignment.parts) {
+        try {
+          assertLexicallyInWorkspace(createRoot, path.join(configAssignment.path, part.path));
+        } catch (error) {
+          escapeMessage = error instanceof Error ? error.message : String(error);
+          break;
+        }
+      }
+      if (escapeMessage !== undefined) {
+        events.emit({ level: 'error', message: `Part mapping failed for ${configAssignment.name}: ${escapeMessage}` });
+        assignmentActionType = 'error';
+        assignmentReason = `Part mapping failed: ${escapeMessage}`;
+      }
+      // For creation, we mark all parts as needing creation/upload
+      for (const part of escapeMessage === undefined ? configAssignment.parts : []) {
         // A directory a partial pull marked is never planned, on create as on
         // update (detectChangedDirectories): the template copy is complete,
         // and a reset:1 upload of the partial local tree would delete what

@@ -17,7 +17,7 @@ import * as path from 'path';
 import { promises as fs } from 'fs';
 import { hashUploadTree, type FollowedLink, type FollowOptions, type SymlinkRefusal } from '../utils/upload-tree';
 import type { PullZipSettings } from '../utils/zip-switches';
-import { isPathConfinedToBase } from '../utils/path-security';
+import { isLexicallyInside, isPathConfinedToBase } from '../utils/path-security';
 import {
   ELITE_DIRECTORIES,
   CONTAINER_DIRECTORIES,
@@ -275,11 +275,12 @@ export async function detectChangedDirectories(
   knownHashes: ReadonlyMap<DirectoryType, WalkedHash> = new Map(),
   configPath?: string,
 ): Promise<ChangedDirectoriesResult> {
-  // Confinement of the part path comes first — including under forceAll,
-  // whose returned list the publisher will read and upload. Each synced
-  // directory is then judged by its walk (spec R1): one that is a link out of
-  // the workspace refuses only itself.
-  await assertConfinedToWorkspace(baseDir, path.join(assignmentPath, partPath));
+  // Lexical confinement of the part path comes first — including under
+  // forceAll, whose returned list the publisher will read and upload. Each
+  // synced directory is then judged by its walk (spec R1): one that resolves
+  // out of the workspace (itself a link, or under a linked part or assignment
+  // path) refuses only itself.
+  assertLexicallyInWorkspace(baseDir, path.join(assignmentPath, partPath));
 
   const hashes: Record<string, string> = {};
   const followed: Partial<Record<DirectoryType, FollowedLink[]>> = {};
@@ -387,6 +388,21 @@ export async function assertConfinedToWorkspace(baseDir: string, relPath: string
   if (!await isConfinedToWorkspace(baseDir, relPath)) {
     throw new Error(
       `Refusing to access "${relPath}": path escapes the workspace (check vocareum.yaml assignment/part paths and symlinks)`
+    );
+  }
+}
+
+/**
+ * Lexical-only variant for push planning's part path: `../` or an absolute
+ * path in vocareum.yaml is a config error for the whole assignment. A part
+ * path that is lexically inside but resolves outside through a symlink is not
+ * checked here: each synced directory under it is judged by its walk and
+ * refused per directory (`symlink`, `outside`; spec R1).
+ */
+export function assertLexicallyInWorkspace(baseDir: string, relPath: string): void {
+  if (!isLexicallyInside(baseDir, path.resolve(baseDir, relPath))) {
+    throw new Error(
+      `Refusing to access "${relPath}": path escapes the workspace (check vocareum.yaml assignment/part paths)`
     );
   }
 }

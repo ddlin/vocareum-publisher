@@ -235,6 +235,18 @@ describe('listUploadTree / readUploadTree', () => {
     expect(listing).toEqual({ entries: [], followed: [] });
   });
 
+  it('S15: a missing root under a part path linked out of the workspace is refused outside', async () => {
+    const out = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'upload-tree-out-')));
+    try {
+      await link('a1/p', out);
+      const listing = await listUploadTree(abs('a1/p/scripts'), [], follow);
+      expect(listing.refusal).toEqual({ case: 'outside', path: '.' });
+      expect(listing.entries).toEqual([]);
+    } finally {
+      await fs.rm(out, { recursive: true, force: true });
+    }
+  });
+
   it('S16: excluded dot entry under a followed dir clears dot-key', async () => {
     await put('shared/data/x.csv');
     await put('shared/data/.ipynb_checkpoints/x-checkpoint.csv');

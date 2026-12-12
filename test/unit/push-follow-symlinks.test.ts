@@ -97,7 +97,7 @@ const DIRS: DirectoryType[] = ['startercode', 'scripts'];
 
 function makeConfig(
   history: PublishHistory | undefined,
-  opts: { create?: boolean; dirs?: DirectoryType[] } = {},
+  opts: { create?: boolean; dirs?: DirectoryType[]; parts?: string[] } = {},
 ): Config {
   return {
     version: '1.0',
@@ -106,7 +106,9 @@ function makeConfig(
       assignment_id: opts.create === true ? null : 'a1',
       name: 'Lab One', path: 'lab1', create_from_template: opts.create === true,
       ...(opts.create === true ? { template_id: 't1' } : {}),
-      parts: [{ part_id: opts.create === true ? null : 'p1', path: 'part1', directories: opts.dirs ?? DIRS } as Part],
+      parts: (opts.parts ?? ['part1']).map((partPath, i) => ({
+        part_id: opts.create === true ? null : `p${i + 1}`, path: partPath, directories: opts.dirs ?? DIRS,
+      }) as Part),
     }] as Assignment[],
     publish_history: history ? [history] : [],
     publish_options: {
@@ -116,7 +118,7 @@ function makeConfig(
   } as unknown as Config;
 }
 
-const key = (dir: string): string => path.join('lab1', 'part1', dir);
+const key = (dir: string, part = 'part1'): string => path.join('lab1', part, dir);
 const excludes = publishExcludePatterns(makeConfig(undefined));
 
 async function localHash(dir: DirectoryType): Promise<string> {
@@ -133,14 +135,17 @@ function history(state: Record<string, string>, source: 'push' | 'elite' | 'none
   } as PublishHistory;
 }
 
-async function run(config: Config, opts: { configPath?: string } = {}): Promise<PartAction[]> {
-  const plan = await reconcile(config, client, config.publish_history?.[0], {
+async function runPlan(config: Config, opts: { configPath?: string } = {}): Promise<Awaited<ReturnType<typeof reconcile>>> {
+  return reconcile(config, client, config.publish_history?.[0], {
     workspaceRoot: root,
     ...(opts.configPath !== undefined ? { configPath: opts.configPath } : {}),
     asnlibGuard: { courseAssignments: config.assignments },
     layoutCheck: { resolver, verify: verify as never, readRemote: readRemote as never, pushExcludePatterns: excludes },
   });
-  return plan.assignments[0].parts;
+}
+
+async function run(config: Config, opts: { configPath?: string } = {}): Promise<PartAction[]> {
+  return (await runPlan(config, opts)).assignments[0].parts;
 }
 
 describe('push planning refuses unsafe symlinks per directory', () => {
@@ -251,6 +256,76 @@ describe('push planning refuses unsafe symlinks per directory', () => {
     const [gated] = await run(makeConfig(history({ [key('startercode')]: OTHER_HASH, [key('scripts')]: OTHER_HASH }, 'none')));
     expect(gated.blockedDirectories).toEqual([{ dir: 'startercode', reason: 'symlink', detail: 'outside: .' }]);
     expect(gated.changedDirectories).toEqual(['scripts']);
+  });
+
+  describe('S15: part path linked outside the workspace → each directory refused outside, other part proceeds', () => {
+    const twoParts = async (): Promise<void> => {
+      m.listParts.mockResolvedValue([
+        { id: 'p1', seqnum: '0', name: 'p1', deleted: '0', labtype: 'Vocareum Elite' },
+        { id: 'p2', seqnum: '1', name: 'p2', deleted: '0', labtype: 'Vocareum Elite' },
+      ]);
+      await fs.mkdir(path.join(outside, 'part1', 'startercode'), { recursive: true });
+      await fs.writeFile(path.join(outside, 'part1', 'startercode', 'a.py'), 'secret');
+      await link(path.join(outside, 'part1'), 'lab1/part1');
+      await writeFiles('lab1/part2', { 'startercode/a.py': '1', 'scripts/run.sh': 'echo' });
+    };
+    const outsideBlocks = [
+      { dir: 'startercode', reason: 'symlink', detail: 'outside: .' },
+      { dir: 'scripts', reason: 'symlink', detail: 'outside: .' },
+    ];
+    const state = (): Record<string, string> => Object.fromEntries(
+      ['part1', 'part2'].flatMap((p) => DIRS.map((d) => [key(d, p), OTHER_HASH])),
+    );
+
+    for (const source of ['push', 'none'] as const) {
+      it(`update (${source === 'push' ? 'trusted' : 'gated'})`, async () => {
+        await twoParts();
+        const plan = await runPlan(makeConfig(history(state(), source), { parts: ['part1', 'part2'] }));
+        expect(plan.assignments[0].type).toBe('update');
+        const [p1, p2] = plan.assignments[0].parts;
+        expect(p1.blockedDirectories).toEqual(outsideBlocks);
+        expect(p1.changedDirectories).toBeUndefined();
+        expect(p1.dirHashes ?? {}).toEqual({});
+        expect(p2.changedDirectories).toEqual(DIRS);
+        expect(p2.blockedDirectories).toBeUndefined();
+        // Only the part inside the workspace is ever verified.
+        expect(verify.mock.calls.every((c) => (c[0] as { partId: string }).partId === 'p2')).toBe(true);
+      });
+    }
+
+    it('create', async () => {
+      m.listAssignments.mockResolvedValue([]);
+      await twoParts();
+      const plan = await runPlan(makeConfig(undefined, { create: true, parts: ['part1', 'part2'] }));
+      expect(plan.assignments[0].type).toBe('create');
+      const [p1, p2] = plan.assignments[0].parts;
+      expect(p1.blockedDirectories).toEqual(outsideBlocks);
+      expect(p1.changedDirectories).toEqual([]);
+      expect(p1.dirHashes).toBeUndefined();
+      expect(p2.changedDirectories).toEqual(DIRS);
+      expect(Object.keys(p2.dirHashes ?? {})).toEqual(DIRS);
+    });
+
+    it('a linked assignment directory out of the workspace is judged the same way', async () => {
+      await fs.mkdir(path.join(outside, 'lab', 'part1', 'scripts'), { recursive: true });
+      await fs.writeFile(path.join(outside, 'lab', 'part1', 'scripts', 'run.sh'), 'secret');
+      await link(path.join(outside, 'lab'), 'lab1');
+      const [action] = await run(makeConfig(history({ [key('startercode')]: OTHER_HASH, [key('scripts')]: OTHER_HASH })));
+      expect(action.blockedDirectories).toEqual(outsideBlocks);
+      expect(action.changedDirectories).toBeUndefined();
+    });
+  });
+
+  it('lexical ../ part path is still an assignment-level error', async () => {
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
+    for (const create of [false, true]) {
+      if (create) { m.listAssignments.mockResolvedValue([]); }
+      const config = makeConfig(create ? undefined : history({ [key('startercode')]: OTHER_HASH }), { create, parts: ['../../escape'] });
+      const plan = await runPlan(config);
+      expect(plan.assignments[0].type).toBe('error');
+      expect(plan.assignments[0].reason).toMatch(/escapes the workspace/);
+      expect(plan.assignments[0].parts).toEqual([]);
+    }
   });
 
   it('S15: top-level link, unchanged on upgrade → not changed', async () => {
