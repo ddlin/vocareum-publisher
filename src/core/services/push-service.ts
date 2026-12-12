@@ -1147,10 +1147,17 @@ export async function executePush(
   // next push). An incomplete-pull value is never overwritten: push-incomplete
   // would make the next push upload the partly pulled directory with reset:1,
   // deleting what the pull missed.
+  //
+  // A `symlink` block on create is rewritten the same way, and for the same
+  // reason: a retained hash equal to local once the link is fixed would leave
+  // the new part with the template's copy and say nothing (final review #34
+  // I1). On update a symlink block keeps its value: it describes the part.
   for (const assignmentIntent of plan.intent.assignments) {
     for (const partIntent of assignmentIntent.parts) {
       for (const block of partIntent.blockedDirectories ?? []) {
-        if (block.reason !== 'container-asnlib') { continue; }
+        const rewrite = block.reason === 'container-asnlib'
+          || (block.reason === 'symlink' && assignmentIntent.action === 'create');
+        if (!rewrite) { continue; }
         const key = path.join(assignmentIntent.path, partIntent.path, block.dir);
         const currentValue = Object.hasOwn(result.contentState, key) ? result.contentState[key] : undefined;
         if (currentValue === undefined || currentValue === INCOMPLETE_PULL_MARKER) { continue; }
@@ -1964,8 +1971,15 @@ export async function executePush(
                 message,
                 data: directoryBlockedData(partId, changedBlock),
               });
-              // Nothing was sent: the stored hash and source stay as they
-              // were, so the next push plans the directory again.
+              // Nothing was sent. On an existing part the stored hash and
+              // source stay as they were, so the next push plans the
+              // directory again. On a part created in this run no value
+              // describes the new copy: one retained from an older history is
+              // deleted, as U7 does, so it cannot later pass as trusted.
+              if (assignmentIntent.action === 'create' || partIntent.guardAfterCreate !== undefined) {
+                delete result.contentState[dirKey];
+                delete result.contentSource[dirKey];
+              }
               result.failed.push({ type: 'file', id: dirKey, error: message });
               result.success = false;
               if (abortOnError) { shouldAbort = true; break assignmentLoop; }

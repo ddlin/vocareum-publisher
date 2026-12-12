@@ -19,7 +19,7 @@ import type { VerifyOutcome } from '../../src/core/layout-verification';
 import { reconcile } from '../../src/core/reconciler';
 import { createPartLayoutResolver, type PartLayoutResolver } from '../../src/core/part-layout';
 import { calculateDirectoryHash, hashFileMap } from '../../src/utils/files';
-import { detectChangedDirectories, publishExcludePatterns } from '../../src/core/local-scan';
+import { detectChangedDirectories, publishExcludePatterns, PUSH_INCOMPLETE_MARKER } from '../../src/core/local-scan';
 import { DIAGNOSTIC_SEVERITY, DIRECTORY_BLOCKED_REASONS } from '../../src/core/diagnostics';
 import { ENVELOPE_SCHEMA_VERSION } from '../../src/core/report';
 import type { ServiceEvent } from '../../src/core/services/event-sink';
@@ -39,6 +39,7 @@ const m = vi.hoisted(() => ({
   getCourse: vi.fn(),
   listAssignments: vi.fn(),
   getAssignment: vi.fn(),
+  copyAssignment: vi.fn(),
   listParts: vi.fn(),
   getPart: vi.fn(),
   listRubrics: vi.fn(),
@@ -50,7 +51,7 @@ vi.mock('../../src/api/courses', () => ({ getCourse: m.getCourse, updateCourse: 
 vi.mock('../../src/api/assignments', () => ({
   listAssignments: m.listAssignments,
   getAssignment: m.getAssignment,
-  copyAssignment: vi.fn(),
+  copyAssignment: m.copyAssignment,
   updateAssignment: vi.fn(),
 }));
 vi.mock('../../src/api/parts', () => ({ listParts: m.listParts, getPart: m.getPart, updatePart: vi.fn() }));
@@ -850,6 +851,46 @@ describe('push execution re-walks each directory and uploads exactly what it has
  * differs, push then verifies before replacing it, and making the shared
  * target match restores trust on the next pull.
  */
+describe('final review I1: a part created in this run never keeps a retained hash for a held-back directory', () => {
+  /** A repo re-created in a new course: IDs cleared, a trusted history from the old part kept. */
+  async function recreated(): Promise<Config> {
+    m.listAssignments.mockResolvedValue([]);
+    m.copyAssignment.mockResolvedValue({ assignment_id: 'a9', parts: [{ part_id: 'p9', seqnum: '0' }] });
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1', 'scripts/run.sh': 'echo' });
+    const retained = history({ [key('startercode')]: await localHash('startercode'), [key('scripts')]: OTHER_HASH });
+    const config = makeConfig(retained, { create: true });
+    (config.assignments[0] as Assignment & { template_assignment_id?: string }).template_assignment_id = 't1';
+    return config;
+  }
+
+  it('I1: a symlink block planned on create rewrites the retained value to push-incomplete with source push', async () => {
+    const config = await recreated();
+    await link(path.join(outside, 'id_rsa'), 'lab1/part1/startercode/key');
+    const run = await push(config);
+
+    expect(blockedData(run.events)).toEqual([
+      { part_id: 'p9', directory: 'startercode', reason: 'symlink', detail: 'outside: key' },
+    ]);
+    expect(uploadedDirs()).toEqual(['p9/scripts']);
+    expect(run.result.contentState[key('startercode')]).toBe(PUSH_INCOMPLETE_MARKER);
+    expect(run.result.contentSource[key('startercode')]).toBe('push');
+  });
+
+  it('I1: a directory refused at execution on a part created this run drops the retained value and source', async () => {
+    const config = await recreated();
+    const run = await push(config, {
+      duringPrompt: async () => { await fs.writeFile(path.join(root, 'lab1/part1/startercode/a.py'), '2'); },
+    });
+
+    expect(blockedData(run.events)).toEqual([
+      { part_id: 'p9', directory: 'startercode', reason: 'changed-since-plan', detail: 'content-changed' },
+    ]);
+    expect(uploadedDirs()).toEqual(['p9/scripts']);
+    expect(run.result.contentState).not.toHaveProperty(key('startercode'));
+    expect(run.result.contentSource).not.toHaveProperty(key('startercode'));
+  });
+});
+
 describe('pull trust round trip (S11)', () => {
   const ZIP = { enabled: true, timeoutMs: 600_000 };
 
