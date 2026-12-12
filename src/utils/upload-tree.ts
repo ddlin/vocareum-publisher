@@ -209,11 +209,14 @@ export async function listUploadTree(
         await walk(entryAbs, key, outermostLink);
         chain.delete(entryAbs);
       } else if (dirent.isFile()) {
+        // Ruling 3, extended by the final review (I2): the config file is
+        // refused wherever the walk meets it, through a directory link or
+        // under a synced directory that is itself a link. No push ever meant
+        // to upload it, so R6 loses nothing.
+        if (entryAbs === env.configReal) { throw new SymlinkRefusedError({ case: 'config-file', path: key }); }
         if (outermostLink !== undefined) {
-          // Spec R2: a dot-named key a link brings in refuses the directory;
-          // ruling 3: so does the config file reached through a directory link.
+          // Spec R2: a dot-named key a link brings in refuses the directory.
           if (hasDotSegment(key)) { throw new SymlinkRefusedError({ case: 'dot-key', path: key }); }
-          if (entryAbs === env.configReal) { throw new SymlinkRefusedError({ case: 'config-file', path: key }); }
           linkedFiles++;
           linkedBytes += (await fs.stat(entryAbs)).size;
           if (overBudget()) { throw new SymlinkRefusedError({ case: 'too-large', path: outermostLink }); }
@@ -230,7 +233,8 @@ export async function listUploadTree(
     // A linked root's contents are the directory's own (no outermost link):
     // dot files are listed and the budget does not apply, so its hash is
     // unchanged on upgrade. R6 (controller ruling, #34 Task 1). Links inside
-    // it are still judged by R1–R3.
+    // it are still judged by R1–R3, and the config file is still refused
+    // there (final review I2).
     await walk(rootReal, '', undefined);
   } catch (error) {
     if (error instanceof SymlinkRefusedError) { return { entries, followed, refusal: error.refusal }; }

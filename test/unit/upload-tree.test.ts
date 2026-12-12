@@ -221,6 +221,25 @@ describe('listUploadTree / readUploadTree', () => {
     expect(listing.refusal).toEqual({ case: 'dot-key', path: 'data/.env' });
   });
 
+  it('I2: the config file is refused under a synced directory that is itself a link; dot files there still list (R6)', async () => {
+    await put('cfg/vocareum.yaml', 'vocareum: {}');
+    await put('cfg/.env', 'TOKEN=secret');
+    await put('cfg/a.txt', 'a');
+    await fs.mkdir(abs('a1/p'), { recursive: true });
+    await link(SC, '../../cfg');
+    const opts = { workspaceRoot: ws, configPath: abs('cfg/vocareum.yaml') };
+    const listing = await listUploadTree(abs(SC), [], opts);
+    expect(listing.refusal).toEqual({ case: 'config-file', path: 'vocareum.yaml' });
+    const read = await readUploadTree(abs(SC), [], opts);
+    expect(read.files).toEqual({});
+
+    // Without the config file, the linked root's dot files are its own (R6).
+    await fs.rm(abs('cfg/vocareum.yaml'));
+    const kept = await listUploadTree(abs(SC), [], opts);
+    expect(kept.refusal).toBeUndefined();
+    expect(kept.entries.map((e) => e.key).sort()).toEqual(['.env', 'a.txt']);
+  });
+
   it('S15: a synced directory under a linked assignment path is judged as a link', async () => {
     await put('real-a1/p/startercode/main.py');
     await link('a1', 'real-a1');

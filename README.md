@@ -437,7 +437,7 @@ Push follows symlinks. For each link in a directory it uploads a copy of what th
 
 Following is never silent. Push prints a `symlink_followed` warning for each link it will upload, before it asks to proceed. `status --json` reports the same warning for every link it finds. A directory link gets one warning; the files under it are not listed one by one. Nothing is reported for a directory with nothing to upload, or for a link that `exclude_patterns` excludes.
 
-A link may point anywhere inside the workspace (the directory that holds `vocareum.yaml`), including into another assignment's folder or a shared folder outside the part. Keep secrets out of any folder a link can reach, or put them in dot-named paths, which push never follows into.
+A link may point anywhere inside the workspace (the directory that holds `vocareum.yaml`), including into another assignment's folder or a shared folder outside the part. Keep secrets out of any folder a link can reach, or put them in dot-named paths, which push never follows into through a link inside a synced directory. A synced directory that is itself a link is different: its target's dot files upload as its own (see below).
 
 Push refuses the whole directory (`directory_blocked`, reason `symlink`; the run reports `partial`, exit 6) when it meets any of these. Nothing in a refused directory is uploaded, so nothing there is deleted on Vocareum, and the other directories still go. The message names the link and the case.
 
@@ -445,8 +445,8 @@ Push refuses the whole directory (`directory_blocked`, reason `symlink`; the run
 |------|------------|-----|
 | `outside` | The link, or a link it chains through, ends outside the workspace | Point it inside the workspace at a non-dot path, or replace it with a copy |
 | `dot-target` | The link ends at a dot-named path (`.env`, `.git`) | Point it at a non-dot path, or replace it with a copy |
-| `config-file` | The link ends at `vocareum.yaml` | Same |
-| `dot-key` | A dot-named path comes in through a link: the link itself is dot-named, or a linked directory holds a dot-named file or folder (`data/.ipynb_checkpoints/x`) | Add an `exclude_patterns` entry for the link path (`data/.ipynb_checkpoints/**`), or remove the dot path from the linked folder |
+| `config-file` | The link ends at `vocareum.yaml`, or `vocareum.yaml` lies in the tree being uploaded (in a linked folder, or in a synced directory that is itself a link) | Same |
+| `dot-key` | A dot-named path comes in through a link: the link itself is dot-named, or a linked directory holds a dot-named file or folder (`data/.ipynb_checkpoints/x`) | Add an `exclude_patterns` entry for the link path (`data/.ipynb_checkpoints/**`), or remove the dot path from the linked folder. On macOS, `**/.DS_Store` covers Finder's files |
 | `broken` | The link points at nothing | Fix or remove it |
 | `loop` | The link loops, or points at a directory that holds the one being walked (`up -> .`, a cycle through sibling folders) | Fix or remove it |
 | `not-a-file` | The link ends at something that is neither a file nor a directory | Fix or remove it |
@@ -456,7 +456,7 @@ Push refuses the whole directory (`directory_blocked`, reason `symlink`; the run
 Other rules:
 
 - **`exclude_patterns` match the link's path, not its target.** An excluded link is not followed and not reported. A pattern written for a target path does not protect that target from a link somewhere else. Use `exclude_patterns` on the link path.
-- **A synced directory that is itself a link** (`startercode -> ../shared/sc`) is checked the same way: its target must be inside the workspace, not dot-named, not `vocareum.yaml`, a directory, and not broken or looping. Its own contents then upload like any directory's, dot files included. Links inside it follow the rules above.
+- **A synced directory that is itself a link** (`startercode -> ../shared/sc`) is checked the same way: its target must be inside the workspace, not dot-named, not `vocareum.yaml`, a directory, and not broken or looping. Its own contents then upload like any directory's, dot files included, except `vocareum.yaml`, which is refused (`config-file`). Links inside it follow the rules above.
 - **A part path that leaves the workspace through a link** refuses each synced directory under it (`symlink`, case `outside`). A part path written with `../` in `vocareum.yaml` is still an error for the whole assignment.
 - **Files changed after the plan was shown.** Push walks each directory again just before it uploads. If the files, or the bytes a link points to, changed since the plan, it refuses that directory (`changed-since-plan`) and asks you to run `vocgit push` again. A link retargeted outside the workspace in that time is refused as `symlink`.
 - **`--sync-deletes`** follows links too, so the remote copy of a followed link is never planned for deletion.
