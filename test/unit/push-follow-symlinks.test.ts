@@ -639,6 +639,29 @@ describe('push reports followed links before the prompt and refused links as dir
   });
 });
 
+describe('symlink_followed de-duplication (final review m1)', () => {
+  it('m1: two same-named assignments at different paths each get their warning', async () => {
+    m.listAssignments.mockResolvedValue([{ id: 'a1', name: 'Lab One' }, { id: 'a2', name: 'Lab One' }]);
+    for (const lab of ['lab1', 'lab2']) {
+      await writeFiles(`${lab}/part1`, { 'startercode/a.py': '1' });
+      await link('../../../shared/data.csv', `${lab}/part1/startercode/data.csv`);
+    }
+    await writeFiles('shared', { 'data.csv': 'x,y' });
+    const config = makeConfig(undefined, { dirs: ['startercode'] });
+    config.assignments.push({ ...config.assignments[0], assignment_id: 'a2', path: 'lab2' } as Assignment);
+    const { events } = await planOnly(config);
+
+    const followed = followedEvents(events);
+    expect(followed).toHaveLength(2);
+    expect(followed.map((e) => e.message)).toEqual([
+      expect.stringContaining(path.join('lab1', 'part1', 'startercode')),
+      expect.stringContaining(path.join('lab2', 'part1', 'startercode')),
+    ]);
+    // The data keeps the name, not the path.
+    expect(followed.map((e) => (e.data as Record<string, unknown>).assignment)).toEqual(['Lab One', 'Lab One']);
+  });
+});
+
 describe('blockedDirectoryMessage for symlink refusals', () => {
   const fixes: Record<SymlinkRefusalCase, string> = {
     outside: 'point the link inside the repository at a non-dot path, or replace it with a copy',

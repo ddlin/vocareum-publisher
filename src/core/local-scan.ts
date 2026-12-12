@@ -571,7 +571,7 @@ async function scanDirectory(
       undefined, undefined, configPath,
     );
     for (const link of followed[directory] ?? []) {
-      const key = followedLinkDedupKey(assignment.name, part.path, directory, link.path);
+      const key = followedLinkDedupKey(assignment.path, part.path, directory, link.path);
       if (seen.has(key)) { continue; }
       seen.add(key);
       diagnostics.push({

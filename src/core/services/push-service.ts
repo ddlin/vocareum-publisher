@@ -466,7 +466,7 @@ function emitFollowedLinks(
   const byDir = partAction.followedLinks ?? {};
   for (const dir of Object.keys(byDir).sort() as DirectoryType[]) {
     for (const link of byDir[dir] ?? []) {
-      const dedupKey = followedLinkDedupKey(assignment.name, partAction.part.path, dir, link.path);
+      const dedupKey = followedLinkDedupKey(assignment.path, partAction.part.path, dir, link.path);
       if (seen.has(dedupKey)) { continue; }
       seen.add(dedupKey);
       const dirKey = path.join(assignment.path, partAction.part.path, dir);

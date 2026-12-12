@@ -68,9 +68,13 @@ export function normalizedPartPath(partPath: string): string {
   return partPath.replace(/\\/g, '/');
 }
 
-/** The de-duplication key for one `symlink_followed`: one warning per key per run (spec R5). */
-export function followedLinkDedupKey(assignmentName: string, partPath: string, dir: string, linkPath: string): string {
-  return `${assignmentName}\0${normalizedPartPath(partPath)}\0${dir}\0${linkPath}`;
+/**
+ * The de-duplication key for one `symlink_followed`: one warning per key per
+ * run (spec R5). Keyed on the assignment's path, not its name: names need not
+ * be unique, and same-named assignments must not silence each other (D2).
+ */
+export function followedLinkDedupKey(assignmentPath: string, partPath: string, dir: string, linkPath: string): string {
+  return `${normalizedPartPath(path.normalize(assignmentPath))}\0${normalizedPartPath(partPath)}\0${dir}\0${linkPath}`;
 }
 
 /** The `symlink_followed` data for one followed link. */
