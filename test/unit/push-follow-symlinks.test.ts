@@ -34,6 +34,7 @@ import { detectContentDrift, applyPull, inspectPull } from '../../src/core/servi
 import type { HashRefresh, PullInspection, PullResolver } from '../../src/core/services/pull-service';
 import type { PullContext } from '../../src/core/services/context';
 import { pullResultToOutcome } from '../../src/commands/pull';
+import { uploadMapPaths } from '../../src/core/hidden-guard';
 
 const m = vi.hoisted(() => ({
   getCourse: vi.fn(),
@@ -904,6 +905,24 @@ describe('push execution re-walks each directory and uploads exactly what it has
     const config = makeConfig(history({ [key('startercode')]: OTHER_HASH }), { dirs: ['startercode'] });
     const { plan: p } = await planOnly(config, { syncDeletes: true });
     expect(p.intent.assignments[0].parts[0].deletePaths).toEqual(['startercode/stale.txt']);
+  });
+
+  it('#9: planning (hidden guard and --sync-deletes) lists keys without reading a file\'s bytes', async () => {
+    await linkedStartercode();
+    vi.mocked(listFiles).mockResolvedValueOnce([{ path: 'stale.txt', size: 1 }] as never);
+    const config = makeConfig(history({ [key('startercode')]: OTHER_HASH }), { dirs: ['startercode'] });
+    await fs.writeFile(path.join(root, 'vocareum.yaml'), 'placeholder: true\n');
+    const readFile = vi.spyOn(fs, 'readFile');
+    try {
+      const guarded = await uploadMapPaths(path.join(root, key('startercode')), excludes, { workspaceRoot: root, assignmentPath: 'lab1' });
+      expect([...(guarded.paths ?? [])].sort()).toEqual(['a.py', 'data.csv']);
+      const { plan: p } = await planOnly(config, { syncDeletes: true });
+      expect(p.intent.assignments[0].parts[0].deletePaths).toEqual(['startercode/stale.txt']);
+      const contentReads = readFile.mock.calls.map(([f]) => String(f)).filter((f) => f.includes(`${path.sep}lab1${path.sep}`) || f.includes(`${path.sep}shared${path.sep}`));
+      expect(contentReads).toEqual([]);
+    } finally {
+      readFile.mockRestore();
+    }
   });
 
   it('S19b: a synced directory relinked out of the workspace during the prompt → symlink outside, not uploaded', async () => {

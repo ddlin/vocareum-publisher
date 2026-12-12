@@ -82,6 +82,10 @@ vi.mock('../../src/utils/upload-tree', async (importOriginal) => {
     ...(await importOriginal<typeof import('../../src/utils/upload-tree')>()),
     readUploadTree: async (dir: string, excludes: string[]) =>
       ({ files: await mockReadDirectory(dir, excludes), followed: [] }),
+    listUploadTree: async (dir: string, excludes: string[]) => ({
+      entries: Object.keys((await mockReadDirectory(dir, excludes)) ?? {}).map((key) => ({ key, absPath: `${dir}/${key}` })),
+      followed: [],
+    }),
     hashUploadTree: async (dir: string, excludes: string[]) =>
       ({ hash: hashFileMap(await mockReadDirectory(dir, excludes) as Record<string, Buffer>), followed: [] }),
   };

@@ -10,6 +10,10 @@ vi.mock('../../src/utils/upload-tree', async (orig) => {
     ...actual,
     readUploadTree: async (...args: Parameters<typeof actual.readUploadTree>) =>
       readDirStub.fn ? { files: await readDirStub.fn(), followed: [] } : actual.readUploadTree(...args),
+    listUploadTree: async (...args: Parameters<typeof actual.listUploadTree>) =>
+      readDirStub.fn
+        ? { entries: Object.keys(await readDirStub.fn()).map((key) => ({ key, absPath: key })), followed: [] }
+        : actual.listUploadTree(...args),
   };
 });
 

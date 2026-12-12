@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { compileExcludedPathMatcher } from '../utils/files';
-import { readUploadTree, type FollowOptions, type SymlinkRefusal } from '../utils/upload-tree';
+import { listUploadTree, type FollowOptions, type SymlinkRefusal } from '../utils/upload-tree';
 import { hasDotSegment, collapseDotPath } from '../utils/dot-paths';
 import { sanitizeLogString } from '../api/client';
 import { assertConfinedToWorkspace, assertLexicallyInWorkspace, symlinkBlock } from './local-scan';
@@ -44,7 +44,7 @@ export type UploadMapPaths =
 
 /**
  * The exact set of relative paths an upload of this directory would send:
- * the keys of the follow-aware walk (`readUploadTree`), so a followed link's
+ * the keys of the follow-aware walk (`listUploadTree`; no file is read), so a followed link's
  * path counts as re-sent and push-excluded files are absent (spec R7). A walk
  * that refuses a link returns no set: that directory is refused `symlink`
  * (planning already blocked it), never judged on a partial map.
@@ -58,9 +58,9 @@ export async function uploadMapPaths(
   pushExcludePatterns: string[],
   follow: FollowOptions,
 ): Promise<UploadMapPaths> {
-  const walked = await readUploadTree(dirAbs, pushExcludePatterns, follow);
+  const walked = await listUploadTree(dirAbs, pushExcludePatterns, follow);
   if (walked.refusal !== undefined) { return { refusal: walked.refusal }; }
-  return { paths: new Set(Object.keys(walked.files).map((k) => k.replace(/\\/g, '/'))) };
+  return { paths: new Set(walked.entries.map((e) => e.key.replace(/\\/g, '/'))) };
 }
 
 /**

@@ -46,7 +46,7 @@ import {
   symlinkBlock,
 } from '../local-scan';
 import { readFile as readTextFile, hashFileMap } from '../../utils/files';
-import { readUploadTree, SymlinkRefusedError, type FollowOptions } from '../../utils/upload-tree';
+import { listUploadTree, readUploadTree, SymlinkRefusedError, type FollowOptions } from '../../utils/upload-tree';
 import {
   symlinkBlockedMessage, followedLinkMessage, followedLinkKey, followedLinkDedupKey,
   symlinkFollowedData, symlinkBlockedData,
@@ -859,9 +859,9 @@ export async function planPush(
             const dirKey = path.join(action.assignment.path, partAction.part.path, dir);
             const localDirPath = path.resolve(workspaceRoot, dirKey);
             let remoteFiles: Awaited<ReturnType<typeof listFiles>>;
-            let localFiles: Record<string, Buffer>;
+            let localKeys: string[];
             try {
-              [remoteFiles, localFiles] = await Promise.all([
+              [remoteFiles, localKeys] = await Promise.all([
                 listFiles(
                   ctx.client,
                   workingConfig.vocareum.course_id,
@@ -872,14 +872,15 @@ export async function planPush(
                   layout.layoutSource,
                 ),
                 // The follow-aware walk: a followed link's key is uploaded,
-                // so it must not be planned as a remote file to delete.
-                readUploadTree(localDirPath, effectiveExcludePatterns, {
+                // so it must not be planned as a remote file to delete. Keys
+                // only: planning reads no file's bytes.
+                listUploadTree(localDirPath, effectiveExcludePatterns, {
                   workspaceRoot,
                   configPath: path.resolve(workspaceRoot, configPath),
                   assignmentPath: action.assignment.path,
                 }).then((walked) => {
                   if (walked.refusal !== undefined) { throw new SymlinkRefusedError(walked.refusal); }
-                  return walked.files;
+                  return walked.entries.map((e) => e.key);
                 }),
               ]);
             } catch (err) {
@@ -887,7 +888,7 @@ export async function planPush(
                 `Cannot compute push intent: failed to resolve deletions for "${dirKey}": ${err instanceof Error ? err.message : String(err)}`
               );
             }
-            const localFileSet = new Set(Object.keys(localFiles));
+            const localFileSet = new Set(localKeys);
             // Same screening as the uploader's relist, so the approved set is
             // what execution would delete (constraint 15).
             let screened: Awaited<ReturnType<typeof screenExcludedDeletes>>;
