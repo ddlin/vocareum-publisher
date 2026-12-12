@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Diagnostic `symlink_followed` (warn): push or `status --json` will upload a
+  copy of what a link points to. Data: `assignment`, `part`, `directory`,
+  `path`, `target`.
+- `directory_blocked` reason `symlink` (with `detail`); `part_id` may be `null`
+  for a part not yet created.
+- `schema_version` is `"1.3"` (was `"1.2"`).
+
+- `pull --json` `applied.directoriesNotSynced`, and a `Not synced:` summary
+  line: directories pull wrote into but left unsynced because of a skipped
+  path. `applied.filesNotWritten` now also counts Vocareum files skipped for a
+  symlink in such a directory.
+
 ### Changed
 - **Push follows symlinks** (#34). A link inside a pushed directory used to be
   left out of the upload, the hash and the plan. Push now uploads a copy of what
@@ -25,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusals and marks the directory `error`.
 - **Files changed after the plan was shown are refused.** Push walks each
   directory again before uploading; if the files, or the bytes a link points to,
-  changed since the plan, that directory is refused (`changed-since-plan`, "Run
-  vocgit push again") instead of uploading content nobody confirmed.
+  changed since the plan, that directory is refused (`directory_blocked` reason
+  `changed-since-plan`, `detail: "content-changed"`; "Run vocgit push again") instead of uploading content nobody confirmed.
 - **Pull's rule for a lone skipped link changed** (#30, D6). A local file link at
   a Vocareum file's path is now read through: equal bytes count as compared (no
   warning, hash refreshed, never written through). Different bytes, or a link
@@ -37,14 +50,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with empty `fileDiffs`.
 - Help text for `pull --non-interactive` no longer says it makes no changes: it
   can still refresh stored hashes and drop content trust in `vocareum.yaml`.
-
-### Added
-- Diagnostic `symlink_followed` (warn): push or `status --json` will upload a
-  copy of what a link points to. Data: `assignment`, `part`, `directory`,
-  `path`, `target`.
-- `directory_blocked` reason `symlink` (with `detail`); `part_id` may be `null`
-  for a part not yet created.
-- `schema_version` is `"1.3"` (was `"1.2"`).
 
 ### Fixed
 - **Pull no longer records a directory as synced after skipping a path in it**
@@ -62,12 +67,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when pull checks for changes, instead of failing when pull writes the file.
   The outside-the-part check now answers "not confined" when a link cannot be
   resolved at all.
-
-### Added
-- `pull --json` `applied.directoriesNotSynced`, and a `Not synced:` summary
-  line: directories pull wrote into but left unsynced because of a skipped
-  path. `applied.filesNotWritten` now also counts Vocareum files skipped for a
-  symlink in such a directory.
 
 ## [1.8.0] — 2026-12-10
 
