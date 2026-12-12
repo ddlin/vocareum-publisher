@@ -431,6 +431,38 @@ The cost is one zip read of Vocareum's copy per directory that uploads (this doe
 
 With `--abort-on-error` (or `publish_options.abort_on_error`), a refusal stops the rest of that assignment instead of letting other directories go.
 
+### Push and symlinks
+
+Push follows symlinks. For each link in a directory it uploads a copy of what the link points to, never the link itself. The link on Vocareum is lost: Vocareum gets a regular file (or a directory of regular files) at the link's path. Files that pull brought down as plain copies of Vocareum's symlinks are copies already, so nothing changes for them. A hard link is an ordinary file and is uploaded as one.
+
+Following is never silent. Push prints a `symlink_followed` warning for each link it will upload, before it asks to proceed. `status --json` reports the same warning for every link it finds. A directory link gets one warning; the files under it are not listed one by one. Nothing is reported for a directory with nothing to upload, or for a link that `exclude_patterns` excludes.
+
+A link may point anywhere inside the workspace (the directory that holds `vocareum.yaml`), including into another assignment's folder or a shared folder outside the part. Keep secrets out of any folder a link can reach, or put them in dot-named paths, which push never follows into.
+
+Push refuses the whole directory (`directory_blocked`, reason `symlink`; the run reports `partial`, exit 6) when it meets any of these. Nothing in a refused directory is uploaded, so nothing there is deleted on Vocareum, and the other directories still go. The message names the link and the case.
+
+| Case | What it is | Fix |
+|------|------------|-----|
+| `outside` | The link, or a link it chains through, ends outside the workspace | Point it inside the workspace at a non-dot path, or replace it with a copy |
+| `dot-target` | The link ends at a dot-named path (`.env`, `.git`) | Point it at a non-dot path, or replace it with a copy |
+| `config-file` | The link ends at `vocareum.yaml` | Same |
+| `dot-key` | A dot-named path comes in through a link: the link itself is dot-named, or a linked directory holds a dot-named file or folder (`data/.ipynb_checkpoints/x`) | Add an `exclude_patterns` entry for the link path (`data/.ipynb_checkpoints/**`), or remove the dot path from the linked folder |
+| `broken` | The link points at nothing | Fix or remove it |
+| `loop` | The link loops, or points at a directory that holds the one being walked (`up -> .`, a cycle through sibling folders) | Fix or remove it |
+| `not-a-file` | The link ends at something that is neither a file nor a directory | Fix or remove it |
+| `not-a-directory` | A synced directory is a link to a file | Fix or remove it |
+| `too-large` | The links in one synced directory bring in more than 20,000 files or 2 GiB | Exclude part of the linked tree |
+
+Other rules:
+
+- **`exclude_patterns` match the link's path, not its target.** An excluded link is not followed and not reported. A pattern written for a target path does not protect that target from a link somewhere else. Use `exclude_patterns` on the link path.
+- **A synced directory that is itself a link** (`startercode -> ../shared/sc`) is checked the same way: its target must be inside the workspace, not dot-named, not `vocareum.yaml`, a directory, and not broken or looping. Its own contents then upload like any directory's, dot files included. Links inside it follow the rules above.
+- **A part path that leaves the workspace through a link** refuses each synced directory under it (`symlink`, case `outside`). A part path written with `../` in `vocareum.yaml` is still an error for the whole assignment.
+- **Files changed after the plan was shown.** Push walks each directory again just before it uploads. If the files, or the bytes a link points to, changed since the plan, it refuses that directory (`changed-since-plan`) and asks you to run `vocgit push` again. A link retargeted outside the workspace in that time is refused as `symlink`.
+- **`--sync-deletes`** follows links too, so the remote copy of a followed link is never planned for deletion.
+
+**After upgrading.** A directory with a link inside it gets a new content hash, because the link's bytes now count. The next push uploads that directory once (a one-time re-upload), and prints the warnings. If the directory's stored hash is not trusted (see "Layout check after upgrading"), that push first compares Vocareum's copy with the old hash; if they differ, it refuses the directory as `layout-unverified`. A synced directory that was already a link, and a file link replaced with a regular file of the same bytes, keep their hash and upload nothing until something else changes.
+
 ### Pull Command
 
 The `pull` command helps you manage assignment sync issues:
@@ -499,7 +531,12 @@ is a symlink), the marker stays and the pull exits 6 until that is resolved.
 
 **Pull never touches dot-named files.** It does not write, overwrite or delete any local file or directory whose path has a dot-named segment (`.env`, `.git/`), because Vocareum's file listing does not report them reliably and a local copy kept in Git must survive. One exception: an empty configured directory is scaffolded with a `.gitkeep` when none exists; an existing `.gitkeep` (even a symlink) is never touched. A write or unlink that would reach a dot path through a symlink, including a link to a dot path that does not exist yet, is skipped too (`symlink_skipped`, reason `hidden_target`), whether the link is found while checking or appears before the write. A file skipped that way leaves its directory unsynced: an import marks it `incomplete-pull`, a content pull keeps the old stored hash (or marks the directory `incomplete-pull` when it had none), stops trusting the stored record of Vocareum's copy, and prints `Not written:` (even when that file is the only difference, and whether or not you accept the other changes), and the run exits 6. `pull --json` reports the count as `applied.filesNotWritten`.
 
-**Other symlinks in a pulled directory.** Pull never writes to a local file that is itself a symlink, and vocgit's hashes and uploads ignore symlinked files (see [issue #34](https://github.com/ddlin/vocareum-publisher/issues/34)). So a local file symlink at a path Vocareum has is skipped whatever its content (`symlink_skipped`, reason `local_symlink`), and so is a symlink leading outside the part, including a broken one (`escapes_part`). A skip like this, in a directory with nothing else to pull, is only a warning, and the stored hash stays as it was. A local subdirectory that cannot be read is different: its files were not compared, so the run always exits 6. If a directory with any of these skips also has changes that pull writes, it is still not proven to match Vocareum. Pull keeps its stored hash (or marks it `incomplete-pull` when it had none, so push refuses it), and stops trusting the stored record of Vocareum's copy, so a push that would replace the directory checks Vocareum's copy first. It counts each Vocareum file it could not write under `Not written:` and the directory under `Not synced:` (`pull --json`: `applied.filesNotWritten`, `applied.directoriesNotSynced`), and exits 6. Replace the link with a regular file, or remove it, and pull again. A symlink to a directory inside the part is followed when pull writes (see [issue #34](https://github.com/ddlin/vocareum-publisher/issues/34)).
+**Other symlinks in a pulled directory.** Pull never writes to a local file that is itself a symlink. vocgit's hashes and uploads do follow links (see "Push and symlinks"), so pull reads a file link read-only to decide what to do. When a local file link sits at the path of a Vocareum file and its target is inside the workspace (including a shared folder outside the part), pull compares the target's bytes with Vocareum's file:
+
+- **Equal bytes.** The file counts as compared and unchanged. There is no warning, nothing is written, and the directory's stored hash can be refreshed. After a Vocareum edit to a linked file, make the shared target match Vocareum and pull again to get this result.
+- **Different bytes, or a link pull cannot follow** (outside the workspace, broken, or into a dot-named path). The file is skipped whatever its content (`symlink_skipped`, reason `local_symlink`, or `escapes_part` for a link that leaves the part). Pull also drops the directory's `content_source`, so it stops trusting the stored record of Vocareum's copy, even when nothing else in the directory changed. The run still exits 0 with the warning, and a later push of that directory first checks Vocareum's copy and refuses it (`layout-unverified`) while the copy differs. A pull whose only effect is dropping a source rewrites `vocareum.yaml` and reports it as applied (`Sources dropped: N`), even with `--non-interactive`; in `pull --json` the part appears in `inspection.contentDrift` with empty `fileDiffs`.
+
+A skip in a directory that also has changes pull writes is different: that directory is not proven to match Vocareum. Pull keeps its stored hash (or marks it `incomplete-pull` when it had none, so push refuses it), counts each Vocareum file it could not write under `Not written:` and the directory under `Not synced:` (`pull --json`: `applied.filesNotWritten`, `applied.directoriesNotSynced`), and exits 6. A local subdirectory that cannot be read is also always exit 6, since its files were not compared. Replace the link with a regular file, or remove it, and pull again. Pull reads only file links this way; its handling of directory links is unchanged (see [issue #34](https://github.com/ddlin/vocareum-publisher/issues/34)).
 
 Known limit: hard links are not detected. A visible file that is a hard link to a dotfile (the same inode under two names) is overwritten in place by a pull that updates the visible name, which changes the dotfile too. Avoid hard links between dotfiles and synced directories.
 
@@ -975,7 +1012,7 @@ vocgit --version --json | jq .resolved_from     # which binary am I running?
 
 | field | notes |
 |---|---|
-| `schema_version` | **string**, versions the envelope (`"1.2"`; `"1.1"` before the layout codes and `layout-unverified` were added, `"1.0"` before `exclude_pattern_names_directory`) |
+| `schema_version` | **string**, versions the envelope (`"1.3"`; `"1.2"` before `symlink_followed` and the `symlink` reason; `"1.1"` before the layout codes and `layout-unverified` were added, `"1.0"` before `exclude_pattern_names_directory`) |
 | `command` | `pull` · `push` · `status` · `validate` · `fix`; `null` when the invocation named no command vocgit recognises |
 | `generated_at` | ISO-8601 timestamp, always present |
 | `result` | `applied` · `partial` · `reported` · `no-op` · `failed` |
@@ -1004,7 +1041,7 @@ summary. `error` is `null` for `applied`, `reported` and `no-op`.
 > **Migrating from `status --json` before this release:** the report used to be
 > the top-level object with a numeric `schema_version: 1`. It now lives in
 > `payload`, versioned by `payload.payload_schema_version: 2`; the top-level
-> `schema_version` is the envelope string (`"1.2"` now).
+> `schema_version` is the envelope string (`"1.3"` now).
 
 ### Exit codes
 
@@ -1088,6 +1125,7 @@ site disagrees with it:
 | `part_settings_fallback` | warn | part settings were written with some fields dropped (a safer payload) |
 | `part_settings_rejected` | error | every fallback level was rejected; no part settings were written |
 | `unknown_settings` | warn | Vocareum returned settings fields vocgit does not model (kept in `_unknown_settings`) |
+| `symlink_followed` | warn | push (or `status --json`) will upload a copy of what a symlink points to, not the link; see "Push and symlinks" |
 | `symlink_skipped` | warn | pull skipped a file because its local path is a symlink or would land outside the part, or (reason `hidden_target`) because writing it would go through a link into a dot-named path |
 | `insecure_base_url` | warn | a non-standard or non-HTTPS API base URL is in use |
 | `auto_commit_failed` | warn | `--auto-commit` could not commit `vocareum.yaml` |
@@ -1100,12 +1138,12 @@ Pull and push also report these, with structured `data`:
 | Code | Severity | `data` | Meaning |
 |------|----------|--------|---------|
 | `zip_not_used` | warn | `part_id`, `directory`, `reason`, `quarantined` | A directory was pulled file by file although zip is on. `quarantined` is true when this rejection stopped zip for the rest of the part |
-| `directory_blocked` | error | `part_id`, `directory`, `reason` | Push refused to upload a directory |
+| `directory_blocked` | error | `part_id`, `directory`, `reason` (and `detail` for `symlink`) | Push refused to upload a directory. `part_id` is `null` for a part not yet created |
 | `layout_unproven` | warn | `parts` (each `{ path, reason }`) | vocgit could not list a part's workspace root, so it guessed that part's API paths from its labtype. Emitted once per run |
 | `directory_outside_layout` | warn | `path`, `directory`, `architecture` | Pull: Vocareum reports a configured directory absent, and the part's own layout does not have it (for example `docs` on an Elite part). The directory was not read |
 | `exclude_pattern_names_directory` | warn | `pattern`, `directory`, `suggestion` | An `exclude_patterns` entry starts with, or is, a synced directory name. `suggestion` is the pattern to write instead, or `null` when the entry is only the directory name |
 
-`directory_blocked` reasons: `incomplete-pull` (the last pull could not download every file, so uploading would delete them on Vocareum), `container-asnlib` (see "Push and `asnlib`") and `layout-unverified` (the directory's stored hash could not be shown to describe Vocareum's copy; see "Layout check after upgrading"), `hidden-files` (Vocareum holds dot-named files the upload would delete) and `hidden-check-incomplete` (the check for them could not finish); see "Push and dot-named files".
+`directory_blocked` reasons: `incomplete-pull` (the last pull could not download every file, so uploading would delete them on Vocareum), `container-asnlib` (see "Push and `asnlib`") and `layout-unverified` (the directory's stored hash could not be shown to describe Vocareum's copy; see "Layout check after upgrading"), `hidden-files` (Vocareum holds dot-named files the upload would delete) and `hidden-check-incomplete` (the check for them could not finish); see "Push and dot-named files". `symlink` (a link in the directory is refused; see "Push and symlinks"; `detail` is `<case>: <link path>`). `changed-since-plan` (files changed after the plan was shown; push again).
 
 `zip_not_used` reasons:
 

@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Push follows symlinks** (#34). A link inside a pushed directory used to be
+  left out of the upload, the hash and the plan. Push now uploads a copy of what
+  the link points to (a file, or a directory's files), never the link, so the
+  link is lost on Vocareum. Links may point anywhere inside the workspace; see
+  "Push and symlinks" in the README. A directory with a link in it gets a new
+  hash, so its next push re-uploads it once (and, when its stored hash is not
+  trusted, first verifies Vocareum's copy, which can refuse it as
+  `layout-unverified`).
+- **Push refuses a directory when a link cannot be followed safely**:
+  `directory_blocked`, reason `symlink`, with the case and link path in `detail`
+  (outside the workspace, dot-named target, the config file, a dot-named path
+  brought in through a link, broken, loop, not a file or directory, a synced
+  directory linked to a file, or more than 20,000 files / 2 GiB through links).
+  Nothing in that directory is uploaded. `status --json` reports the same
+  refusals and marks the directory `error`.
+- **Files changed after the plan was shown are refused.** Push walks each
+  directory again before uploading; if the files, or the bytes a link points to,
+  changed since the plan, that directory is refused (`changed-since-plan`, "Run
+  vocgit push again") instead of uploading content nobody confirmed.
+- **Pull's rule for a lone skipped link changed** (#30, D6). A local file link at
+  a Vocareum file's path is now read through: equal bytes count as compared (no
+  warning, hash refreshed, never written through). Different bytes, or a link
+  pull cannot follow, is still skipped, and now also drops the directory's
+  `content_source` even when nothing else changed (exit 0, warning). A pull that
+  only drops sources rewrites `vocareum.yaml` and reports `applied` ("Sources
+  dropped: N"). `pull --json` lists such a part in `inspection.contentDrift`
+  with empty `fileDiffs`.
+- Help text for `pull --non-interactive` no longer says it makes no changes: it
+  can still refresh stored hashes and drop content trust in `vocareum.yaml`.
+
+### Added
+- Diagnostic `symlink_followed` (warn): push or `status --json` will upload a
+  copy of what a link points to. Data: `assignment`, `part`, `directory`,
+  `path`, `target`.
+- `directory_blocked` reason `symlink` (with `detail`); `part_id` may be `null`
+  for a part not yet created.
+- `schema_version` is `"1.3"` (was `"1.2"`).
+
 ### Fixed
 - **Pull no longer records a directory as synced after skipping a path in it**
   (#30). A directory where the content check skipped a path (`symlink_skipped`
