@@ -189,25 +189,56 @@ describe('listUploadTree / readUploadTree', () => {
     await expect(calculateDirectoryHash(abs(SC), [], follow)).rejects.toBeInstanceOf(SymlinkRefusedError);
   });
 
-  it('S15: dot file under a top-level-linked synced dir is listed, not dot-key', async () => {
-    await put('a1/shared/sc/.gitignore', '*.log');
+  it('D7: a dot file under a top-level-linked synced dir is dot-key; an exclude pattern clears it', async () => {
+    await put('a1/shared/sc/.env', 'TOKEN=secret');
     await put('a1/shared/sc/main.py', 'm');
     await fs.mkdir(abs('a1/p'), { recursive: true });
     await link(SC, '../shared/sc');
     const listing = await listUploadTree(abs(SC), [], follow);
-    expect(listing.refusal).toBeUndefined();
-    expect(listing.entries.map((e) => e.key).sort()).toEqual(['.gitignore', 'main.py']);
-    expect(listing.followed).toEqual([{ path: '.', target: 'a1/shared/sc' }]);
+    expect(listing.refusal).toEqual({ case: 'dot-key', path: '.env' });
+    const read = await readUploadTree(abs(SC), [], follow);
+    expect(read.files).toEqual({});
+
+    const cleared = await listUploadTree(abs(SC), ['.env'], follow);
+    expect(cleared.refusal).toBeUndefined();
+    expect(cleared.entries.map((e) => e.key)).toEqual(['main.py']);
   });
 
-  it('S15: dot file under a synced dir under a linked part path is listed, not dot-key', async () => {
+  it('D7: a .git tree under a top-level-linked synced dir is dot-key', async () => {
+    await put('a1/shared/sc/.git/config', '[core]');
+    await put('a1/shared/sc/main.py', 'm');
+    await fs.mkdir(abs('a1/p'), { recursive: true });
+    await link(SC, '../shared/sc');
+    expect((await listUploadTree(abs(SC), [], follow)).refusal).toEqual({ case: 'dot-key', path: '.git/config' });
+  });
+
+  it('D7: a dot file under a synced dir under a linked part path is dot-key', async () => {
     await put('a1/real-p/startercode/.gitignore', '*.log');
     await put('a1/real-p/startercode/main.py', 'm');
     await link('a1/p', 'real-p');
     const listing = await listUploadTree(abs(SC), [], follow);
-    expect(listing.refusal).toBeUndefined();
-    expect(listing.entries.map((e) => e.key).sort()).toEqual(['.gitignore', 'main.py']);
-    expect(listing.followed).toEqual([{ path: '.', target: 'a1/real-p/startercode' }]);
+    expect(listing.refusal).toEqual({ case: 'dot-key', path: '.gitignore' });
+  });
+
+  it('D7: the link budget applies under a top-level-linked synced dir', async () => {
+    await put('a1/shared/sc/a.bin', Buffer.alloc(40));
+    await put('a1/shared/sc/b.bin', Buffer.alloc(40));
+    await fs.mkdir(abs('a1/p'), { recursive: true });
+    await link(SC, '../shared/sc');
+    const limits = { maxFiles: 1000, maxBytes: 50 };
+    expect((await listUploadTree(abs(SC), [], { workspaceRoot: ws, limits })).refusal).toEqual({ case: 'too-large', path: '.' });
+    expect((await listUploadTree(abs(SC), [], { workspaceRoot: ws, limits: { maxFiles: 1, maxBytes: 2 ** 31 } })).refusal)
+      .toEqual({ case: 'too-large', path: '.' });
+  });
+
+  it('R6: a linked synced dir with no dot entries hashes as the plain directory did', async () => {
+    await put('a1/shared/sc/main.py', 'm');
+    await put('a1/shared/sc/sub/data.csv', 'd');
+    await fs.mkdir(abs('a1/p'), { recursive: true });
+    await link(SC, '../shared/sc');
+    const linked = await calculateDirectoryHash(abs(SC), [], follow);
+    expect(linked).toBe(await calculateDirectoryHash(abs('a1/shared/sc'), [], follow));
+    expect(linked).toBe(hashFileMap((await readUploadTree(abs(SC), [], follow)).files));
   });
 
   it('S15: a nested link inside a linked root that brings in a dot entry is still dot-key', async () => {
@@ -221,9 +252,8 @@ describe('listUploadTree / readUploadTree', () => {
     expect(listing.refusal).toEqual({ case: 'dot-key', path: 'data/.env' });
   });
 
-  it('I2: the config file is refused under a synced directory that is itself a link; dot files there still list (R6)', async () => {
+  it('I2: the config file is refused under a synced directory that is itself a link; its dot files are dot-key (D7)', async () => {
     await put('cfg/vocareum.yaml', 'vocareum: {}');
-    await put('cfg/.env', 'TOKEN=secret');
     await put('cfg/a.txt', 'a');
     await fs.mkdir(abs('a1/p'), { recursive: true });
     await link(SC, '../../cfg');
@@ -233,11 +263,11 @@ describe('listUploadTree / readUploadTree', () => {
     const read = await readUploadTree(abs(SC), [], opts);
     expect(read.files).toEqual({});
 
-    // Without the config file, the linked root's dot files are its own (R6).
+    // Without the config file, a dot file in the linked root is refused (D7).
     await fs.rm(abs('cfg/vocareum.yaml'));
+    await put('cfg/.env', 'TOKEN=secret');
     const kept = await listUploadTree(abs(SC), [], opts);
-    expect(kept.refusal).toBeUndefined();
-    expect(kept.entries.map((e) => e.key).sort()).toEqual(['.env', 'a.txt']);
+    expect(kept.refusal).toEqual({ case: 'dot-key', path: '.env' });
   });
 
   it('S15: a synced directory under a linked assignment path is judged as a link', async () => {

@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hash, so its next push re-uploads it once (and, when its stored hash is not
   trusted, first verifies Vocareum's copy, which can refuse it as
   `layout-unverified`).
+- **Dot-named files are never uploaded through a link**, including from a
+  synced directory that is itself a link or sits under a linked part or
+  assignment path. Such a directory used to upload its target's dot files
+  (`.env`, `.git/`) as its own; a dot-named entry now refuses it (`dot-key`)
+  until an `exclude_patterns` entry names it, and the 20,000-file / 2 GiB link
+  budget applies to it.
 - **Push refuses a directory when a link cannot be followed safely**:
   `directory_blocked`, reason `symlink`, with the case and link path in `detail`
   (outside the workspace, dot-named target, the config file, a dot-named path

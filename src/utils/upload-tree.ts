@@ -230,12 +230,13 @@ export async function listUploadTree(
     const rootReal = await resolveRoot(dirAbs, env, followed);
     if (rootReal === undefined) { return { entries, followed }; }
     chain.add(rootReal);
-    // A linked root's contents are the directory's own (no outermost link):
-    // dot files are listed and the budget does not apply, so its hash is
-    // unchanged on upgrade. R6 (controller ruling, #34 Task 1). Links inside
-    // it are still judged by R1–R3, and the config file is still refused
-    // there (final review I2).
-    await walk(rootReal, '', undefined);
+    // A synced directory that is itself a link, or sits under a linked part
+    // or assignment path, brings its whole contents in through that link:
+    // dot-named entries refuse it and the link budget applies (spec D7,
+    // which replaces the Task 1 exemption). Without dot entries its hash is
+    // unchanged on upgrade (R6).
+    const rootIsLinked = followed.some((link) => link.path === '.');
+    await walk(rootReal, '', rootIsLinked ? '.' : undefined);
   } catch (error) {
     if (error instanceof SymlinkRefusedError) { return { entries, followed, refusal: error.refusal }; }
     throw error;
@@ -247,8 +248,7 @@ export async function listUploadTree(
  * Resolve the synced directory itself. It is judged like a link when it is
  * one, or when it sits under a linked assignment or part path (its real path
  * differs from its lexical place in the workspace): spec R1 and S15. Its
- * contents are then walked as plain contents, as `readdir` always did, so its
- * hash does not change on upgrade (spec R6).
+ * contents then count as brought in by a link (spec D7).
  *
  * @returns The real path to walk, or undefined when the directory is missing
  */
