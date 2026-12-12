@@ -226,6 +226,10 @@ export async function listUploadTree(
     const rootReal = await resolveRoot(dirAbs, env, followed);
     if (rootReal === undefined) { return { entries, followed }; }
     chain.add(rootReal);
+    // A linked root's contents are the directory's own (no outermost link):
+    // dot files are listed and the budget does not apply, so its hash is
+    // unchanged on upgrade. R6 (controller ruling, #34 Task 1). Links inside
+    // it are still judged by R1–R3.
     await walk(rootReal, '', undefined);
   } catch (error) {
     if (error instanceof SymlinkRefusedError) { return { entries, followed, refusal: error.refusal }; }

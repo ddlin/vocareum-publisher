@@ -189,6 +189,38 @@ describe('listUploadTree / readUploadTree', () => {
     await expect(calculateDirectoryHash(abs(SC), [], follow)).rejects.toBeInstanceOf(SymlinkRefusedError);
   });
 
+  it('S15: dot file under a top-level-linked synced dir is listed, not dot-key', async () => {
+    await put('a1/shared/sc/.gitignore', '*.log');
+    await put('a1/shared/sc/main.py', 'm');
+    await fs.mkdir(abs('a1/p'), { recursive: true });
+    await link(SC, '../shared/sc');
+    const listing = await listUploadTree(abs(SC), [], follow);
+    expect(listing.refusal).toBeUndefined();
+    expect(listing.entries.map((e) => e.key).sort()).toEqual(['.gitignore', 'main.py']);
+    expect(listing.followed).toEqual([{ path: '.', target: 'a1/shared/sc' }]);
+  });
+
+  it('S15: dot file under a synced dir under a linked part path is listed, not dot-key', async () => {
+    await put('a1/real-p/startercode/.gitignore', '*.log');
+    await put('a1/real-p/startercode/main.py', 'm');
+    await link('a1/p', 'real-p');
+    const listing = await listUploadTree(abs(SC), [], follow);
+    expect(listing.refusal).toBeUndefined();
+    expect(listing.entries.map((e) => e.key).sort()).toEqual(['.gitignore', 'main.py']);
+    expect(listing.followed).toEqual([{ path: '.', target: 'a1/real-p/startercode' }]);
+  });
+
+  it('S15: a nested link inside a linked root that brings in a dot entry is still dot-key', async () => {
+    await put('a1/shared/sc/main.py', 'm');
+    await put('shared/data/x.csv');
+    await put('shared/data/.env', 'TOKEN=secret');
+    await fs.mkdir(abs('a1/p'), { recursive: true });
+    await link(SC, '../shared/sc');
+    await link('a1/shared/sc/data', '../../../shared/data');
+    const listing = await listUploadTree(abs(SC), [], follow);
+    expect(listing.refusal).toEqual({ case: 'dot-key', path: 'data/.env' });
+  });
+
   it('S15: a synced directory under a linked assignment path is judged as a link', async () => {
     await put('real-a1/p/startercode/main.py');
     await link('a1', 'real-a1');
