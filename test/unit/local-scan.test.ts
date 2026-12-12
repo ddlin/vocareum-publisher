@@ -644,6 +644,10 @@ describe('scanLocalContent: symlink diagnostics (#34, S13)', () => {
       expect(followed[0].data).toMatchObject({
         assignment: 'Lab 1', part: 'part1', directory: 'startercode', path: 'shared',
       });
+      // Status uploads nothing: its message says what a push would do.
+      expect(followed[0].message).toContain('push would upload a copy of');
+      expect(followed[0].message).toContain('if this directory is pushed');
+      expect(followed[0].message).not.toContain('will receive');
       const blocked = result.diagnostics.filter((d) => d.code === 'directory_blocked');
       expect(blocked).toHaveLength(1);
       expect(blocked[0].level).toBe('error');

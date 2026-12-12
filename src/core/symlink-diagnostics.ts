@@ -58,9 +58,18 @@ export function followedLinkKey(dirKey: string, linkPath: string): string {
   return linkPath === '.' ? dirKey : path.join(dirKey, linkPath);
 }
 
-/** The `symlink_followed` message for one followed link. */
+/** The `symlink_followed` message push gives for a link it is about to upload. */
 export function followedLinkMessage(linkKey: string, target: string): string {
   return `Following the symlink ${linkKey}: Vocareum will receive a copy of \`${target}\`, not a link.`;
+}
+
+/**
+ * The `symlink_followed` message `status --json` gives. Status uploads
+ * nothing, and the next push may upload nothing either (an unchanged
+ * directory), so it says what a push would do.
+ */
+export function followedLinkStatusMessage(linkKey: string, target: string): string {
+  return `${linkKey} is a symlink: push would upload a copy of \`${target}\`, not a link, if this directory is pushed.`;
 }
 
 /** The part path as diagnostics name it: forward slashes. */

@@ -30,7 +30,7 @@ import {
 } from '../types/config';
 import type { BlockedDirectory } from '../types/state';
 import {
-  symlinkBlockedMessage, followedLinkMessage, followedLinkKey, followedLinkDedupKey,
+  symlinkBlockedMessage, followedLinkStatusMessage, followedLinkKey, followedLinkDedupKey,
   symlinkFollowedData, symlinkBlockedData,
 } from './symlink-diagnostics';
 
@@ -577,7 +577,7 @@ async function scanDirectory(
       diagnostics.push({
         code: 'symlink_followed',
         level: 'warn',
-        message: followedLinkMessage(followedLinkKey(relPath, link.path), link.target),
+        message: followedLinkStatusMessage(followedLinkKey(relPath, link.path), link.target),
         data: symlinkFollowedData(assignment.name, part.path, directory, link),
       });
     }

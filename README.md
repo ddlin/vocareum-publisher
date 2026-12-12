@@ -435,7 +435,7 @@ With `--abort-on-error` (or `publish_options.abort_on_error`), a refusal stops t
 
 Push follows symlinks. For each link in a directory it uploads a copy of what the link points to, never the link itself. The link on Vocareum is lost: Vocareum gets a regular file (or a directory of regular files) at the link's path. Files that pull brought down as plain copies of Vocareum's symlinks are copies already, so nothing changes for them. A hard link is an ordinary file and is uploaded as one.
 
-Following is never silent. Push prints a `symlink_followed` warning for each link it will upload, before it asks to proceed. `status --json` reports the same warning for every link it finds. A directory link gets one warning, not one per file under it (a link nested inside it gets its own). Push reports nothing for a directory with nothing to upload, or for a link that `exclude_patterns` excludes.
+Following is never silent. Push prints a `symlink_followed` warning for each link it will upload, before it asks to proceed. `status --json` reports the same code for every link it finds, worded as what a push would do: status uploads nothing, and a push of an unchanged directory uploads nothing either. A directory link gets one warning, not one per file under it (a link nested inside it gets its own). Push reports nothing for a directory with nothing to upload, or for a link that `exclude_patterns` excludes.
 
 A link may point anywhere inside the workspace (the directory that holds `vocareum.yaml`), including into another assignment's folder or a shared folder outside the part. Keep secrets out of any folder a link can reach, or put them in dot-named paths, which push never uploads through a link: a dot-named file or folder in anything a link brings in refuses the directory (`dot-key`) until an `exclude_patterns` entry names it. This includes a synced directory that is itself a link, and one under a linked part or assignment path.
 
@@ -1130,7 +1130,7 @@ site disagrees with it:
 | `part_settings_fallback` | warn | part settings were written with some fields dropped (a safer payload) |
 | `part_settings_rejected` | error | every fallback level was rejected; no part settings were written |
 | `unknown_settings` | warn | Vocareum returned settings fields vocgit does not model (kept in `_unknown_settings`) |
-| `symlink_followed` | warn | push (or `status --json`) will upload a copy of what a symlink points to, not the link; see "Push and symlinks" |
+| `symlink_followed` | warn | push will upload a copy of what a symlink points to, not the link; from `status --json`, a link a push would follow if the directory is pushed (status uploads nothing); see "Push and symlinks" |
 | `symlink_skipped` | warn | pull skipped a file because its local path is a symlink or would land outside the part, or (reason `hidden_target`) because writing it would go through a link into a dot-named path |
 | `insecure_base_url` | warn | a non-standard or non-HTTPS API base URL is in use |
 | `auto_commit_failed` | warn | `--auto-commit` could not commit `vocareum.yaml` |

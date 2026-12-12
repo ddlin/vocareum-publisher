@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Diagnostic `symlink_followed` (warn): push will upload a copy of what a link
-  points to (also reported by `status --json`). Data: `assignment`, `part`
+  points to (also reported by `status --json`, worded as what a push of the
+  directory would do). Data: `assignment`, `part`
   (the part path), `directory`, `path`, `target`.
 - `directory_blocked` reason `symlink` (with `detail`); `part_id` may be `null`
   for a part not yet created.
