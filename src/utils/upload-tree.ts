@@ -268,6 +268,20 @@ async function realPathDiffers(entryAbs: string): Promise<boolean> {
  * @returns The real path to walk, or undefined when the directory is missing
  */
 async function resolveRoot(dirAbs: string, env: Env, followed: FollowedLink[]): Promise<string | undefined> {
+  try {
+    return await resolveRootUnchecked(dirAbs, env, followed);
+  } catch (error) {
+    // A looping part or assignment path makes every lstat or realpath under
+    // it fail with ELOOP: a refusal of this directory, not a crash of the
+    // whole plan (spec S5).
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new SymlinkRefusedError({ case: 'loop', path: '.' });
+    }
+    throw error;
+  }
+}
+
+async function resolveRootUnchecked(dirAbs: string, env: Env, followed: FollowedLink[]): Promise<string | undefined> {
   const rootAbs = path.resolve(dirAbs);
   let lstat: Stats;
   try {

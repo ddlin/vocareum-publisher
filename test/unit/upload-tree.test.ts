@@ -280,6 +280,17 @@ describe('listUploadTree / readUploadTree', () => {
     expect(listing.entries.map((e) => e.key)).toEqual(['main.py']);
   });
 
+  it('#8: a looping part or assignment path refuses the directory as loop instead of throwing', async () => {
+    await fs.mkdir(abs('a1'), { recursive: true });
+    await link('a1/p', 'p');
+    expect((await listUploadTree(abs(SC), [], follow)).refusal).toEqual({ case: 'loop', path: '.' });
+    await expect(calculateDirectoryHash(abs(SC), [], follow)).rejects.toBeInstanceOf(SymlinkRefusedError);
+
+    await fs.rm(abs('a1'), { recursive: true });
+    await link('a1', 'a1');
+    expect((await listUploadTree(abs(SC), [], follow)).refusal).toEqual({ case: 'loop', path: '.' });
+  });
+
   it('a missing root is an empty listing', async () => {
     const listing = await listUploadTree(abs('nope/startercode'), [], follow);
     expect(listing).toEqual({ entries: [], followed: [] });

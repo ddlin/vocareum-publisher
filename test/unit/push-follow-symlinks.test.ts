@@ -354,6 +354,24 @@ describe('push planning refuses unsafe symlinks per directory', () => {
     });
   });
 
+  it('#8: a looping part path refuses each directory as symlink loop; the other part proceeds (update and create)', async () => {
+    await writeFiles('lab1/part2', { 'startercode/a.py': '1', 'scripts/run.sh': 'echo' });
+    await fs.mkdir(path.join(root, 'lab1'), { recursive: true });
+    await link('part1', 'lab1/part1');
+    m.listParts.mockResolvedValue([
+      { id: 'p1', seqnum: '0', name: 'p1', deleted: '0', labtype: 'Vocareum Elite' },
+      { id: 'p2', seqnum: '1', name: 'p2', deleted: '0', labtype: 'Vocareum Elite' },
+    ]);
+    for (const create of [false, true]) {
+      const parts = await run(makeConfig(undefined, { parts: ['part1', 'part2'], create }));
+      expect(parts[0].blockedDirectories).toEqual([
+        expect.objectContaining({ dir: 'startercode', reason: 'symlink', detail: 'loop: .' }),
+        expect.objectContaining({ dir: 'scripts', reason: 'symlink', detail: 'loop: .' }),
+      ]);
+      expect(parts[1].blockedDirectories).toBeUndefined();
+    }
+  });
+
   it('lexical ../ part path is still an assignment-level error', async () => {
     await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
     for (const create of [false, true]) {
