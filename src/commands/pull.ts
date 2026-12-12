@@ -213,8 +213,11 @@ export function serializePullInspection(inspection: PullInspection): unknown {
     contentDrift: inspection.contentDrift.map((assignment) => ({
       ...assignment,
       // directoryReads carries hashes and layouts for apply's source writes only.
-      // unsyncedSkips is apply's bookkeeping; the warnings already name each path.
-      partsDrift: assignment.partsDrift.map(({ remoteFiles, directoryReads: _reads, unsyncedSkips: _skips, ...part }) => ({
+      // unsyncedSkips and trustDrops are apply's bookkeeping; the warnings
+      // already name each path.
+      partsDrift: assignment.partsDrift.map(({
+        remoteFiles, directoryReads: _reads, unsyncedSkips: _skips, trustDrops: _drops, ...part
+      }) => ({
         ...part,
         remoteFileCount: Object.keys(remoteFiles).length,
       })),

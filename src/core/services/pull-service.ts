@@ -32,7 +32,7 @@ import {
   readDirectory,
   compileExcludedPathMatcher,
 } from '../../utils/files';
-import type { FollowOptions } from '../../utils/upload-tree';
+import { resolveFollowableLink, type FollowOptions } from '../../utils/upload-tree';
 import { hasDotSegment } from '../../utils/dot-paths';
 import { isPathConfinedToBase, resolvesToHiddenTarget } from '../../utils/path-security';
 import { getCommitSha, getGitUserName } from '../../utils/git';
@@ -458,6 +458,13 @@ export interface PartContentDrift {
   /** What the check's read of each directory proves, for the `content_source`
    *  apply writes beside a hash. Never serialized. */
   directoryReads?: Partial<Record<DirectoryType, DirectoryRead>>;
+  /** State keys of directories holding a local file link that does not follow
+   *  or whose target differs from Vocareum's file (#34 D6), and that have a
+   *  stored `content_source`. Apply drops each source whatever the user
+   *  chooses, so the next push verifies Vocareum's copy before replacing it.
+   *  A part with only these still reaches apply, without a prompt. Never
+   *  serialized. */
+  trustDrops?: string[];
 }
 
 /** A path a content-drift check skipped, and why (see `unsyncedSkips`). */
@@ -1434,6 +1441,28 @@ async function walkLocalDirectory(
   return result;
 }
 
+/**
+ * Whether a local path is a file link that follows by R1 and whose target's
+ * bytes equal Vocareum's (#34 R9). Read-only: the link is never written
+ * through. Any doubt (a refusal, a directory target, a read error) is false.
+ */
+async function linkedFileEqualsRemote(
+  linkAbs: string,
+  remote: Buffer | string,
+  follow: FollowOptions,
+): Promise<boolean> {
+  const fs = await import('fs/promises');
+  try {
+    if (!(await fs.lstat(linkAbs)).isSymbolicLink()) { return false; }
+    const judged = await resolveFollowableLink(linkAbs, follow);
+    if (!judged.ok) { return false; }
+    const local = await fs.readFile(judged.targetAbs);
+    return local.equals(Buffer.isBuffer(remote) ? remote : Buffer.from(remote));
+  } catch {
+    return false;
+  }
+}
+
 /** History error for a directory left unsynced by another drift-check skip (#30). */
 const SKIPPED_NOT_SYNCED =
   'not synced: a symlink or unreadable path in it was skipped, so it may not match Vocareum; its stored hash was not advanced';
@@ -1524,6 +1553,7 @@ export async function detectContentDrift(
   const hashingExcludes = publishExcludePatterns(config);
   const isLocalExcluded = compileExcludedPathMatcher(hashingExcludes);
   const contentState = config.publish_history?.[0]?.content_state ?? {};
+  const contentSource = config.publish_history?.[0]?.content_source ?? {};
   const onLocalExcluded = (key: string): void => {
     // `.gitkeep` is a built-in scaffold, not a user exclusion: no line for it.
     if (path.posix.basename(key) === '.gitkeep') { return; }
@@ -1649,6 +1679,23 @@ export async function detectContentDrift(
         const hiddenTargetSkipped: string[] = [];
         // Other skips (#30): they leave their directory unproven.
         const unsyncedSkips: UnsyncedSkip[] = [];
+        // Directories whose trust a skipped file link drops (#34 D6). Only
+        // keys with a stored source: dropping none changes nothing.
+        const trustDrops = new Set<string>();
+        const follow: FollowOptions = {
+          workspaceRoot, assignmentPath: assignment.path, ...(configPath !== undefined ? { configPath } : {}),
+        };
+        // A skipped remote file whose local path is a file link: unless the
+        // link follows and its bytes equal Vocareum's, Vocareum's copy may
+        // hold an edit no local hash describes, so the directory's stored
+        // hash is no longer trusted to describe Vocareum (D6).
+        const dropTrustUnlessEqual = async (remotePath: string, localPath: string, remote: Buffer | string): Promise<void> => {
+          const fsp = await import('fs/promises');
+          const isLink = await fsp.lstat(localPath).then((st) => st.isSymbolicLink(), () => false);
+          if (!isLink || await linkedFileEqualsRemote(localPath, remote, follow)) { return; }
+          const key = path.join(localBasePath, remotePath.split('/')[0]);
+          if (Object.hasOwn(contentSource, key)) { trustDrops.add(key); }
+        };
 
         for (const [remotePath, remoteContent] of Object.entries(remoteFiles)) {
           validatePath(localBaseAbs, remotePath);
@@ -1664,6 +1711,7 @@ export async function detectContentDrift(
                 { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'escapes_part' } });
               omittedDirs.add(remotePath.split('/')[0]);
               unsyncedSkips.push({ path: remotePath, reason: 'escapes_part', remote: true });
+              await dropTrustUnlessEqual(remotePath, localPath, remoteContent);
               continue;
             }
             // A link that resolves into a dot path (`alias -> ../.private`):
@@ -1675,6 +1723,7 @@ export async function detectContentDrift(
                 { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'hidden_target' } });
               omittedDirs.add(remotePath.split('/')[0]);
               hiddenTargetSkipped.push(remotePath);
+              await dropTrustUnlessEqual(remotePath, localPath, remoteContent);
               continue;
             }
             // apply writes this file through writeFileUnderBase, which refuses to
@@ -1688,13 +1737,17 @@ export async function detectContentDrift(
               localIsSymlink = (await fsp.lstat(localPath)).isSymbolicLink();
             } catch { /* ENOENT (e.g. locally-deleted path) → not a symlink */ }
             if (localIsSymlink) {
-              // Not compared even when the bytes agree: vocgit's hashes and
-              // uploads skip symlinked files (#34), so a directory holding one
-              // can never be proven to match Vocareum's copy (#30).
+              // A link that follows by R1 to Vocareum's bytes is compared and
+              // equal (#34 R9): hashes follow links now, so its directory can
+              // be proven to match. It is never added to the write map:
+              // writeFileUnderBase refuses a final link, and the link must not
+              // be written through. The read (directoryReads) still counts it.
+              if (await linkedFileEqualsRemote(localPath, remoteContent, follow)) { continue; }
               warnFn(`Skipping "${remotePath}" in content drift check for "${assignment.name}": local path is a symlink and cannot be safely overwritten`,
                 { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'local_symlink' } });
               omittedDirs.add(remotePath.split('/')[0]);
               unsyncedSkips.push({ path: remotePath, reason: 'local_symlink', remote: true });
+              await dropTrustUnlessEqual(remotePath, localPath, remoteContent);
               continue;
             }
           }
@@ -1849,8 +1902,10 @@ export async function detectContentDrift(
         // (AGENTS.md #9) and a mixed run can record plain success.
         // A hidden-target skip must reach apply too: with nothing else to
         // change the run would otherwise read as clean (exit 0).
+        // A trust drop alone reaches apply as well, which drops the source
+        // without a prompt (#34 D6).
         if (fileDiffs.length > 0 || incompleteDirectories.length > 0 || stillIncomplete.length > 0 ||
-            hiddenTargetSkipped.length > 0) {
+            hiddenTargetSkipped.length > 0 || trustDrops.size > 0) {
           partsDrift.push({
             partId: configPart.part_id,
             partName: configPart.name ?? 'Part',
@@ -1863,6 +1918,7 @@ export async function detectContentDrift(
             ...(stillIncomplete.length > 0 ? { stillIncompleteDirectories: stillIncomplete } : {}),
             ...(hiddenTargetSkipped.length > 0 ? { hiddenTargetSkipped: [...hiddenTargetSkipped].sort() } : {}),
             ...(unsyncedSkips.length > 0 ? { unsyncedSkips } : {}),
+            ...(trustDrops.size > 0 ? { trustDrops: [...trustDrops].sort() } : {}),
           });
         }
       }
@@ -2280,15 +2336,20 @@ export async function applyPull(
   if (hashRefresh.length > 0) { events.emit({ level: 'newline' }); }
 
   // ── Process content drift ─────────────────────────────────────────────────
-  if (inspection.contentDrift.length > 0) {
-    events.emit({ level: 'info', message: `Found ${inspection.contentDrift.length} assignment(s) with content changes on Vocareum.` });
+  // An assignment whose only finding is a trust drop (#34 D6) has nothing to
+  // pull, keep or skip: it is not prompted, and its drop is applied below.
+  const promptedDrift = inspection.contentDrift.filter((drift) => drift.partsDrift.some((pd) =>
+    pd.fileDiffs.length > 0 || (pd.incompleteDirectories?.length ?? 0) > 0 ||
+    (pd.stillIncompleteDirectories?.length ?? 0) > 0 || (pd.hiddenTargetSkipped?.length ?? 0) > 0));
+  if (promptedDrift.length > 0) {
+    events.emit({ level: 'info', message: `Found ${promptedDrift.length} assignment(s) with content changes on Vocareum.` });
     events.emit({ level: 'newline' });
 
-    for (let i = 0; i < inspection.contentDrift.length; i++) {
-      const drift = inspection.contentDrift[i];
-      const issue: PullIssueContentDrift = { kind: 'content-drift', drift, index: i, total: inspection.contentDrift.length };
+    for (let i = 0; i < promptedDrift.length; i++) {
+      const drift = promptedDrift[i];
+      const issue: PullIssueContentDrift = { kind: 'content-drift', drift, index: i, total: promptedDrift.length };
 
-      events.emit({ level: 'plain', message: `[${i + 1}/${inspection.contentDrift.length}] ${drift.assignmentName} (ID: ${drift.assignmentId})` });
+      events.emit({ level: 'plain', message: `[${i + 1}/${promptedDrift.length}] ${drift.assignmentName} (ID: ${drift.assignmentId})` });
 
       for (const partDrift of drift.partsDrift) {
         const partLabel = partDrift.partPath === '.' ? '' : ` (${partDrift.partName})`;
@@ -2480,6 +2541,29 @@ export async function applyPull(
     }
   }
 
+  // ── Drop trust (#34 D6) ───────────────────────────────────────────────────
+  // Whatever the action, including skip and keep: Vocareum's copy of a linked
+  // file differs from local (or the link does not follow), so the stored
+  // hash no longer describes Vocareum. Applied after every content write, so
+  // nothing above re-sets these sources; hash refresh never covers them (the
+  // check omitted their directories).
+  const previousSources = config.publish_history?.[0]?.content_source ?? {};
+  let trustDropped = false;
+  for (const drift of inspection.contentDrift) {
+    for (const partDrift of drift.partsDrift) {
+      for (const key of partDrift.trustDrops ?? []) {
+        sourceWrites.set(key, null);
+        if (Object.hasOwn(previousSources, key)) {
+          trustDropped = true;
+          events.emit({
+            level: 'info',
+            message: `${key}/: a linked file in it was not compared equal to Vocareum's copy; its next push checks Vocareum's copy first`,
+          });
+        }
+      }
+    }
+  }
+
   // ── Apply hash refreshes ──────────────────────────────────────────────────
   const refreshExcludes = publishExcludePatterns(config);
   for (const entry of hashRefresh) {
@@ -2535,7 +2619,9 @@ export async function applyPull(
   let newPublishHistory: PublishHistory[] | undefined;
   // A skipped or kept check writes nothing on its own (the help promises no
   // changes then); only an entry written for other reasons reports it.
-  if (Object.keys(importedContentState).length > 0 || importFailures.length > 0 || driftStillIncomplete.length > 0) {
+  // A dropped source is a change to record, even with nothing else written.
+  if (Object.keys(importedContentState).length > 0 || importFailures.length > 0 || driftStillIncomplete.length > 0 ||
+      trustDropped) {
     const commitSha = await getCommitSha(workspaceRoot).catch(() => 'unknown');
     const gitUserName = await getGitUserName(workspaceRoot).catch(() => null);
     const publishedBy = gitUserName ?? 'pull-command';

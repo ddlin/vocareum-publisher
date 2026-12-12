@@ -30,6 +30,10 @@ import type { SymlinkRefusalCase } from '../../src/utils/upload-tree';
 import { NonInteractivePrompter } from '../../src/core/services/context';
 import { planPush, executePush, blockedDirectoryMessage } from '../../src/core/services/push-service';
 import { listFiles } from '../../src/api/content';
+import { detectContentDrift, applyPull } from '../../src/core/services/pull-service';
+import type { HashRefresh, PullInspection, PullResolver } from '../../src/core/services/pull-service';
+import type { PullContext } from '../../src/core/services/context';
+import { pullResultToOutcome } from '../../src/commands/pull';
 
 const m = vi.hoisted(() => ({
   getCourse: vi.fn(),
@@ -838,5 +842,96 @@ describe('push execution re-walks each directory and uploads exactly what it has
     ]);
     // Refused before anything was sent: not marked push-incomplete.
     expect(run.result.contentState[key('startercode')]).toBe(OTHER_HASH);
+  });
+});
+
+/**
+ * S11 (#34 D6): pull drops trust when Vocareum's copy of a linked file
+ * differs, push then verifies before replacing it, and making the shared
+ * target match restores trust on the next pull.
+ */
+describe('pull trust round trip (S11)', () => {
+  const ZIP = { enabled: true, timeoutMs: 600_000 };
+
+  async function pull(config: Config, remote: Record<string, string>): Promise<{
+    warnings: Array<Record<string, unknown>>;
+    entry: PublishHistory | undefined;
+    result: Awaited<ReturnType<typeof applyPull>>;
+    prompted: ReturnType<typeof vi.fn>;
+  }> {
+    m.downloadContent.mockResolvedValueOnce(Object.fromEntries(Object.entries(remote).map(([k, v]) => [k, Buffer.from(v)])));
+    const warnings: Array<Record<string, unknown>> = [];
+    const refreshes: HashRefresh[] = [];
+    const configPath = path.join(root, 'vocareum.yaml');
+    const drift = await detectContentDrift(
+      config, client, new Set<string>(), root,
+      (_m, d) => { if (d !== undefined) { warnings.push(d as Record<string, unknown>); } },
+      undefined, undefined, ZIP, undefined, refreshes, resolver, configPath,
+    );
+    const update = vi.fn().mockResolvedValue(undefined);
+    const prompted = vi.fn().mockResolvedValue('skip');
+    const ctx: PullContext = {
+      persistedConfig: config, effectiveConfig: config, configPath, workspaceRoot: root,
+      events: { emit: () => undefined }, prompter: new NonInteractivePrompter(), client,
+      partLayouts: resolver,
+    } as unknown as PullContext;
+    const inspection: PullInspection = { orphans: [], stale: [], settingsDrift: [], contentDrift: drift, hashRefresh: refreshes };
+    const r = {
+      resolveOrphanAction: vi.fn(), resolveStaleAction: vi.fn(), resolveSettingsDriftAction: vi.fn(),
+      resolveContentDriftAction: prompted, resolveImportPath: vi.fn(),
+    } as unknown as PullResolver;
+    const result = await applyPull({ applyConfigUpdate: update } as unknown as LockedSession, ctx,
+      { nonInteractive: true, verbose: false, skipContent: false }, inspection, r);
+    const entry = (update.mock.calls[0]?.[0] as { publish_history?: PublishHistory[] } | undefined)?.publish_history?.[0];
+    return { warnings, entry, result, prompted };
+  }
+
+  it('S11: Vocareum edited the linked copy, nothing else drifted → warning, exit 0, content_source dropped, no failed history entry', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1', 'shared/data.csv': 'x,y' });
+    await link('../shared/data.csv', 'lab1/part1/startercode/data.csv');
+    const pushedHash = await localHash('startercode');
+    const pushed = history({ [key('startercode')]: pushedHash });
+
+    // Vocareum's copy of data.csv was edited; a.py is unchanged.
+    const first = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1', 'startercode/data.csv': 'x,z' });
+    expect(first.warnings).toEqual([expect.objectContaining({
+      code: 'symlink_skipped', data: expect.objectContaining({ path: 'startercode/data.csv', reason: 'local_symlink' }),
+    })]);
+    expect(first.prompted).not.toHaveBeenCalled();
+    expect(first.result.skipped).toBe(0);
+    expect(pullResultToOutcome(first.result, { hasFindings: first.result.skipped > 0, failures: 0 }).category).toBeUndefined();
+    expect(first.entry?.status).toBe('success');
+    expect(first.entry?.failed).toBeUndefined();
+    expect(first.entry?.content_state[key('startercode')]).toBe(pushedHash);
+    expect(first.entry?.content_source?.[key('startercode')]).toBeUndefined();
+    expect(await fs.readFile(path.join(root, 'lab1/part1/shared/data.csv'), 'utf8')).toBe('x,y');
+
+    // The next push of the directory (a local edit) verifies Vocareum's copy
+    // first and refuses it while it differs.
+    await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
+    outcomes.startercode = { verified: false, check: 'mismatch', reason: 'hashes differ' };
+    const [refused] = await run(makeConfig(first.entry, { dirs }));
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(refused.blockedDirectories).toEqual([
+      { dir: 'startercode', reason: 'layout-unverified', check: 'mismatch', detail: 'hashes differ' },
+    ]);
+
+    // The user drops the edit and makes the shared target match Vocareum.
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1', 'shared/data.csv': 'x,z' });
+    const second = await pull(makeConfig(first.entry, { dirs }), { 'startercode/a.py': '1', 'startercode/data.csv': 'x,z' });
+    expect(second.warnings).toEqual([]);
+    expect(second.result.hashesRefreshed).toBe(1);
+    expect(second.entry?.status).toBe('success');
+    expect(second.entry?.content_state[key('startercode')]).toBe(await localHash('startercode'));
+    expect(second.entry?.content_source?.[key('startercode')]).toBe('elite');
+
+    // Trust is back: push is a no-op and reads nothing from Vocareum.
+    verify.mockClear();
+    delete outcomes.startercode;
+    const [noop] = await run(makeConfig(second.entry, { dirs }));
+    expect(verify).not.toHaveBeenCalled();
+    expect(noop.blockedDirectories).toBeUndefined();
+    expect(noop.changedDirectories ?? []).toEqual([]);
   });
 });
