@@ -180,7 +180,7 @@ export async function listUploadTree(
       if (shouldExclude(key)) { continue; }
       const entryAbs = path.join(dirReal, dirent.name);
 
-      if (dirent.isSymbolicLink()) {
+      if (dirent.isSymbolicLink() || (dirent.isDirectory() && await realPathDiffers(entryAbs))) {
         const judged = await judgeTarget(entryAbs, env);
         if (!judged.ok) { throw new SymlinkRefusedError({ case: judged.case, path: key }); }
         if (hasDotSegment(key)) { throw new SymlinkRefusedError({ case: 'dot-key', path: key }); }
@@ -242,6 +242,21 @@ export async function listUploadTree(
     throw error;
   }
   return { entries, followed };
+}
+
+/**
+ * Whether a directory entry under a real path resolves somewhere else. A
+ * Windows junction may not report as a symlink (spec R1), so a nested
+ * directory is judged as a link when its real path differs from its place,
+ * as `resolveRoot` judges the root. A path that cannot be resolved differs:
+ * `judgeTarget` then names the case.
+ */
+async function realPathDiffers(entryAbs: string): Promise<boolean> {
+  try {
+    return (await fs.realpath(entryAbs)) !== entryAbs;
+  } catch {
+    return true;
+  }
 }
 
 /**

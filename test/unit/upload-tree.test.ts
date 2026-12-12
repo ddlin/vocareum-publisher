@@ -4,7 +4,8 @@
  * os.tmpdir() sits under the /var -> /private/var link, which the walker must
  * not mistake for a followed link (Review Focus 4).
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import type { Dirent } from 'fs';
 import { promises as fs } from 'fs';
 import { createHash } from 'crypto';
 import * as os from 'os';
@@ -337,6 +338,71 @@ describe('listUploadTree / readUploadTree', () => {
 
   it('S20: backslash-relative dot path is refused', () => {
     expect(toPosixRelative('sub\\.env')).toBe('sub/.env');
+  });
+
+  describe('#7: a nested directory whose real path differs from its place is judged as a link', () => {
+    /** Make every symlink to a directory report as a plain directory, as a junction may on Windows. */
+    function disguiseLinks(): () => void {
+      const original = fs.readdir.bind(fs);
+      const spy = vi.spyOn(fs, 'readdir').mockImplementation((async (p: string, opts?: unknown) => {
+        const entries = await (original as (p: string, o?: unknown) => Promise<Dirent[]>)(p, opts);
+        if (typeof opts !== 'object' || opts === null || !(opts as { withFileTypes?: boolean }).withFileTypes) { return entries; }
+        return Promise.all(entries.map(async (d) => {
+          if (!d.isSymbolicLink()) { return d; }
+          const isDir = await fs.stat(path.join(p, d.name)).then((st) => st.isDirectory(), () => false);
+          if (!isDir) { return d; }
+          return Object.assign(Object.create(Object.getPrototypeOf(d) as object) as Dirent, d, {
+            isSymbolicLink: () => false, isDirectory: () => true, isFile: () => false,
+          });
+        }));
+      }) as unknown as typeof fs.readdir);
+      return () => spy.mockRestore();
+    }
+
+    it('POSIX symlink: behaviour unchanged (followed, reported)', async () => {
+      await put('shared/data/a.csv', 'A');
+      await put(`${SC}/main.py`);
+      await link(`${SC}/data`, '../../../shared/data');
+      const listing = await listUploadTree(abs(SC), [], follow);
+      expect(listing.refusal).toBeUndefined();
+      expect(listing.followed).toEqual([{ path: 'data', target: 'shared/data' }]);
+      expect(listing.entries.map((e) => e.key).sort()).toEqual(['data/a.csv', 'main.py']);
+    });
+
+    it('a link that reports as a plain directory is still followed and reported', async () => {
+      await put('shared/data/a.csv', 'A');
+      await put(`${SC}/main.py`);
+      await link(`${SC}/data`, '../../../shared/data');
+      const restore = disguiseLinks();
+      try {
+        const listing = await listUploadTree(abs(SC), [], follow);
+        expect(listing.refusal).toBeUndefined();
+        expect(listing.followed).toEqual([{ path: 'data', target: 'shared/data' }]);
+      } finally { restore(); }
+    });
+
+    it('a link that reports as a plain directory into a dot path or outside is refused', async () => {
+      await put('.secret/a.txt');
+      await link(`${SC}/s`, '../../../.secret');
+      const restore = disguiseLinks();
+      try {
+        expect((await listUploadTree(abs(SC), [], follow)).refusal).toEqual({ case: 'dot-target', path: 's' });
+      } finally { restore(); }
+
+      await fs.rm(abs(`${SC}/s`));
+      const out = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'upload-tree-out-')));
+      try {
+        await put(`${SC}/x.txt`);
+        await fs.writeFile(path.join(out, 'secret.txt'), 'secret');
+        await link(`${SC}/o`, out);
+        const restore2 = disguiseLinks();
+        try {
+          expect((await listUploadTree(abs(SC), [], follow)).refusal).toEqual({ case: 'outside', path: 'o' });
+        } finally { restore2(); }
+      } finally {
+        await fs.rm(out, { recursive: true, force: true });
+      }
+    });
   });
 
   it.skipIf(process.platform !== 'win32')('S20: a junction is followed or refused like a symlink', async () => {
