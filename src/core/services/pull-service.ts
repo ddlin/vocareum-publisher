@@ -2008,8 +2008,10 @@ export async function inspectPull(
 
   // Run reconciliation to find orphans and stale assignments.
   // Pass ctx.events so "Fetching current state from Vocareum..." goes through events.
+  // walkCreates off: pull never uses a create's hashes, and an unreadable
+  // pending-create directory must not abort it (final review m2).
   const plan = await reconcile(config, client, undefined, {
-    workspaceRoot, configPath: path.resolve(workspaceRoot, ctx.configPath), events,
+    workspaceRoot, configPath: path.resolve(workspaceRoot, ctx.configPath), events, walkCreates: false,
   });
 
   const staleAssignmentIds = new Set(plan.staleInConfig.map(s => s.assignment_id));

@@ -534,6 +534,13 @@ export async function reconcile(
      * `--replace-hidden`. Never called for a part created in this run.
      */
     allowHiddenReplace?: (target: HiddenReplaceTarget) => Promise<boolean>;
+    /**
+     * Walk and hash each directory of an assignment to be created (spec R4,
+     * S14). Defaults to true: push's plan must carry real hashes. Pull sets
+     * false: its inspection never uses a create's hashes, and an unreadable
+     * directory there must not abort the pull (final review m2).
+     */
+    walkCreates?: boolean;
   } = {}
 ): Promise<ReconciliationPlan> {
   const events: EventSink = options.events ?? new LoggerEventSink();
@@ -984,6 +991,11 @@ export async function reconcile(
           const key = path.join(configAssignment.path, part.path, dir);
           if (lastPublishHistory?.content_state?.[key] === INCOMPLETE_PULL_MARKER) {
             blocked.push({ dir, reason: 'incomplete-pull' });
+            continue;
+          }
+          // Pull: planned without a hash; nothing it does reads one.
+          if (options.walkCreates === false) {
+            planned.push(dir);
             continue;
           }
           // Fail closed, as planPush did when it hashed created parts: a plan

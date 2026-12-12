@@ -30,7 +30,7 @@ import type { SymlinkRefusalCase } from '../../src/utils/upload-tree';
 import { NonInteractivePrompter } from '../../src/core/services/context';
 import { planPush, executePush, blockedDirectoryMessage } from '../../src/core/services/push-service';
 import { listFiles } from '../../src/api/content';
-import { detectContentDrift, applyPull } from '../../src/core/services/pull-service';
+import { detectContentDrift, applyPull, inspectPull } from '../../src/core/services/pull-service';
 import type { HashRefresh, PullInspection, PullResolver } from '../../src/core/services/pull-service';
 import type { PullContext } from '../../src/core/services/context';
 import { pullResultToOutcome } from '../../src/commands/pull';
@@ -636,6 +636,26 @@ describe('push reports followed links before the prompt and refused links as dir
     const partActions = p.execution.reconciliation.assignments[0].parts;
     expect(partActions.filter((a) => a.followedLinks?.startercode !== undefined)).toHaveLength(2);
     expect(followedEvents(events)).toHaveLength(1);
+  });
+});
+
+describe('pull does not walk pending creates (final review m2)', () => {
+  it('m2: an unreadable pending-create directory does not abort inspectPull', async () => {
+    m.listAssignments.mockResolvedValue([]);
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
+    const unreadable = path.join(root, 'lab1/part1/startercode');
+    await fs.chmod(unreadable, 0o000);
+    try {
+      const config = makeConfig(undefined, { create: true, dirs: ['startercode'] });
+      const ctx = {
+        persistedConfig: config, effectiveConfig: config, configPath: path.join(root, 'vocareum.yaml'), workspaceRoot: root,
+        events: { emit: () => undefined }, prompter: new NonInteractivePrompter(), client, partLayouts: resolver,
+      } as unknown as PullContext;
+      const inspection = await inspectPull(ctx, { nonInteractive: true, verbose: false, skipContent: false } as never);
+      expect(inspection.orphans).toEqual([]);
+    } finally {
+      await fs.chmod(unreadable, 0o755);
+    }
   });
 });
 
