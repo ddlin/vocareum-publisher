@@ -304,7 +304,9 @@ export async function readUploadTree(
 ): Promise<{ files: Record<string, Buffer>; followed: FollowedLink[]; refusal?: SymlinkRefusal }> {
   const listing = await listUploadTree(dirAbs, excludePatterns, opts);
   if (listing.refusal !== undefined) { return { files: {}, followed: listing.followed, refusal: listing.refusal }; }
-  const files: Record<string, Buffer> = {};
+  // Null prototype: a file named `__proto__` is an own key like any other,
+  // so the map hashes and uploads what the walk listed (G3).
+  const files: Record<string, Buffer> = Object.create(null) as Record<string, Buffer>;
   for (const entry of listing.entries) {
     files[entry.key] = await fs.readFile(entry.absPath);
   }

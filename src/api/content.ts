@@ -482,15 +482,18 @@ export function chunkFilesBySize(files: FileMap, maxChunkBytes: number): FileMap
   const oversized = paths.filter((p) => contentByteLength(files[p]) > maxChunkBytes);
   const regular = paths.filter((p) => contentByteLength(files[p]) <= maxChunkBytes);
 
-  const chunks: FileMap[] = oversized.map((p) => ({ [p]: files[p] }));
+  // Null-prototype chunks: assigning a `__proto__` key to `{}` would hit the
+  // prototype setter and silently drop that file from the upload.
+  const emptyChunk = (): FileMap => Object.create(null) as FileMap;
+  const chunks: FileMap[] = oversized.map((p) => { const c = emptyChunk(); c[p] = files[p]; return c; });
 
-  let current: FileMap = {};
+  let current: FileMap = emptyChunk();
   let currentBytes = 0;
   for (const p of regular) {
     const size = contentByteLength(files[p]);
     if (currentBytes > 0 && currentBytes + size > maxChunkBytes) {
       chunks.push(current);
-      current = {};
+      current = emptyChunk();
       currentBytes = 0;
     }
     current[p] = files[p];

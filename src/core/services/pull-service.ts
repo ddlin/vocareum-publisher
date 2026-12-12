@@ -182,7 +182,8 @@ function directoryReads(args: {
   for (const dir of args.directories) {
     if (args.unread.has(dir)) { continue; }
     const prefix = `${dir}/`;
-    const relative: FileMap = {};
+    // Null prototype, as on the upload path: a `__proto__` key stays a file.
+    const relative: FileMap = Object.create(null) as FileMap;
     for (const [key, bytes] of Object.entries(args.files)) {
       if (!key.startsWith(prefix) || managedLinkCovering(key, args.managedLinks) !== undefined) { continue; }
       relative[key.slice(prefix.length)] = bytes;

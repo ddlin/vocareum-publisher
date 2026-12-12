@@ -831,6 +831,22 @@ describe('push execution re-walks each directory and uploads exactly what it has
     expect(retargeted.result.success).toBe(true);
   });
 
+  it('a __proto__ upload key: plan hash = execution hash = recorded hash, and the file is uploaded', async () => {
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
+    await writeFiles('shared', { 'file': 'proto bytes' });
+    await link('../../../shared/file', 'lab1/part1/startercode/__proto__');
+    const run = await push(makeConfig(history({ [key('startercode')]: OTHER_HASH }), { dirs: ['startercode'] }));
+    expect(blockedData(run.events)).toEqual([]);
+    expect(run.result.success).toBe(true);
+    expect(uploads).toHaveLength(1);
+    expect(Object.keys(uploads[0].files).sort()).toEqual(['__proto__', 'a.py']);
+    expect(Object.getOwnPropertyDescriptor(uploads[0].files, '__proto__')?.value.toString()).toBe('proto bytes');
+    const planned = run.plan.intent.assignments[0].parts[0].contentHashes.startercode;
+    expect(hashFileMap(uploads[0].files)).toBe(planned);
+    expect(run.result.contentState[key('startercode')]).toBe(planned);
+    expect(planned).toBe(await localHash('startercode'));
+  });
+
   it('upload map is the walked map: the bytes sent hash to the plan, including a followed link', async () => {
     await linkedStartercode();
     const run = await push(makeConfig(bothChanged()));

@@ -16,6 +16,15 @@ describe('chunkFilesBySize', () => {
     expect(chunkFilesBySize(files, 100)).toEqual([files]);
   });
 
+  it('keeps a __proto__ key as a file in its chunk', () => {
+    const files: Record<string, Buffer> = Object.create(null) as Record<string, Buffer>;
+    files['__proto__'] = buf(10);
+    files.b = buf(10);
+    const chunks = chunkFilesBySize(files, 100);
+    expect(chunks).toHaveLength(1);
+    expect(Object.keys(chunks[0]).sort()).toEqual(['__proto__', 'b']);
+  });
+
   it('splits on the cumulative byte budget', () => {
     const chunks = chunkFilesBySize({ a: buf(60), b: buf(60), c: buf(10) }, 100);
     expect(chunks).toHaveLength(2);
