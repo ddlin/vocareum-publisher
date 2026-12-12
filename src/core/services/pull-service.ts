@@ -32,7 +32,7 @@ import {
   readDirectory,
   compileExcludedPathMatcher,
 } from '../../utils/files';
-import { listUploadTree, resolveFollowableLink, type FollowOptions, type UploadTreeListing } from '../../utils/upload-tree';
+import { listUploadTree, resolveFollowableLink, SymlinkRefusedError, type FollowOptions, type UploadTreeListing } from '../../utils/upload-tree';
 import { hasDotSegment } from '../../utils/dot-paths';
 import { isPathConfinedToBase, resolvesToHiddenTarget } from '../../utils/path-security';
 import { getCommitSha, getGitUserName } from '../../utils/git';
@@ -2162,6 +2162,8 @@ export async function applyPull(
   const importedContentState: Record<string, string> = {};
   /** `content_source` writes beside `importedContentState`: `null` deletes the key's source. */
   const sourceWrites = new Map<string, ContentSource | null>();
+  /** True when a post-apply rehash refused by a link dropped a stored source. */
+  let rehashDroppedSource = false;
   /** Misses from incomplete imports, recorded in publish_history (AGENTS.md #9). */
   const importMisses: DownloadFailure[] = [];
   /** Imports that failed outright: not saved, but recorded in history (AGENTS.md #9). */
@@ -2610,8 +2612,24 @@ export async function applyPull(
               );
               importedContentState[stateKey] = hash;
               sourceWrites.set(stateKey, sourceWriteFor(partDrift.directoryReads?.[dir], hash));
-            } catch {
-              // Directory may not exist
+            } catch (error) {
+              // A refused link: pull wrote into the directory but cannot hash
+              // it, so the stored hash no longer describes the disk and the
+              // stored trust in Vocareum's copy is dropped (constraint 9, G6).
+              if (error instanceof SymlinkRefusedError) {
+                sourceWrites.set(stateKey, null);
+                if (Object.hasOwn(config.publish_history?.[0]?.content_source ?? {}, stateKey)) {
+                  rehashDroppedSource = true;
+                  result.sourcesDropped++;
+                  events.emit({
+                    level: 'warn',
+                    message: `${stateKey}/: pull wrote into it but a symlink in it is refused (${error.refusal.case}: ` +
+                      `${error.refusal.path}), so its stored hash was not advanced; ` +
+                      `the next push that uploads this directory checks Vocareum's copy first`,
+                  });
+                }
+              }
+              // Otherwise the directory may not exist.
             }
           }
         }
@@ -2716,7 +2734,7 @@ export async function applyPull(
   // changes then); only an entry written for other reasons reports it.
   // A dropped source is a change to record, even with nothing else written.
   if (Object.keys(importedContentState).length > 0 || importFailures.length > 0 || driftStillIncomplete.length > 0 ||
-      trustDropped) {
+      trustDropped || rehashDroppedSource) {
     const commitSha = await getCommitSha(workspaceRoot).catch(() => 'unknown');
     const gitUserName = await getGitUserName(workspaceRoot).catch(() => null);
     const publishedBy = gitUserName ?? 'pull-command';

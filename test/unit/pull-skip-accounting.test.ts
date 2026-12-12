@@ -710,6 +710,19 @@ describe('pull trust and equal bytes (#34 R9, D6)', () => {
     expect(run.drift).toEqual([]);
   });
 
+  it('#12: a post-apply rehash refused by a link keeps the stored hash and drops the source', async () => {
+    await put('asn1/startercode/a.py', 'old');
+    await fs.symlink('nonexistent', path.join(workspaceRoot, 'asn1/startercode/broken'));
+    mockDownloadContent.mockResolvedValue({ 'startercode/a.py': Buffer.from('new') });
+    const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
+    const run = await driftCheck(config);
+    const applied = await applyDrift(config, run);
+    expect(await read('asn1/startercode/a.py')).toBe('new');
+    expect(applied.entry?.content_state[SC]).toBe('OLD-SC');
+    expect(sourceOf(applied.entry)?.[SC]).toBeUndefined();
+    expect(applied.result.sourcesDropped).toBe(1);
+  });
+
   it('inspection JSON has no trustDrops', async () => {
     await put('asn1/shared/data.csv', 'LOCAL');
     await fs.mkdir(path.join(workspaceRoot, SC), { recursive: true });
