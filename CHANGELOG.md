@@ -50,8 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a Vocareum file's path is now read through: equal bytes count as compared (no
   warning, hash refreshed, never written through). Different bytes, or a link
   pull cannot follow, is still skipped, and now also drops the directory's
-  `content_source` even when nothing else changed (exit 0, warning). A pull that
-  only drops sources rewrites `vocareum.yaml` and reports `applied` ("Sources
+  `content_source` even when nothing else changed (exit 0, warning), so the
+  next push that uploads the directory verifies Vocareum's copy first (a push
+  with no local change uploads nothing and checks nothing). A pull that only
+  drops sources rewrites `vocareum.yaml` and reports `applied` ("Sources
   dropped: N"). `pull --json` lists such a part in `inspection.contentDrift`
   with empty `fileDiffs`.
 - **Pull compares files under a link that leaves the part.** A path that

@@ -943,6 +943,7 @@ describe('pull trust round trip (S11)', () => {
     result: Awaited<ReturnType<typeof applyPull>>;
     prompted: ReturnType<typeof vi.fn>;
     drift: Awaited<ReturnType<typeof detectContentDrift>>;
+    infos: string[];
   }> {
     m.downloadContent.mockResolvedValueOnce(Object.fromEntries(Object.entries(remote).map(([k, v]) => [k, Buffer.from(v)])));
     const warnings: Array<Record<string, unknown>> = [];
@@ -955,9 +956,11 @@ describe('pull trust round trip (S11)', () => {
     );
     const update = vi.fn().mockResolvedValue(undefined);
     const prompted = vi.fn().mockResolvedValue('skip');
+    const infos: string[] = [];
     const ctx: PullContext = {
       persistedConfig: config, effectiveConfig: config, configPath, workspaceRoot: root,
-      events: { emit: () => undefined }, prompter: new NonInteractivePrompter(), client,
+      events: { emit: (e: ServiceEvent) => { if (e.level === 'info') { infos.push(e.message); } } },
+      prompter: new NonInteractivePrompter(), client,
       partLayouts: resolver,
     } as unknown as PullContext;
     const inspection: PullInspection = { orphans: [], stale: [], settingsDrift: [], contentDrift: drift, hashRefresh: refreshes };
@@ -968,7 +971,7 @@ describe('pull trust round trip (S11)', () => {
     const result = await applyPull({ applyConfigUpdate: update } as unknown as LockedSession, ctx,
       { nonInteractive: true, verbose: false, skipContent: false }, inspection, r);
     const entry = (update.mock.calls[0]?.[0] as { publish_history?: PublishHistory[] } | undefined)?.publish_history?.[0];
-    return { warnings, entry, result, prompted, drift };
+    return { warnings, entry, result, prompted, drift, infos };
   }
 
   it('S11: Vocareum edited the linked copy, nothing else drifted → warning, exit 0, content_source dropped, no failed history entry', async () => {
@@ -991,6 +994,15 @@ describe('pull trust round trip (S11)', () => {
     expect(first.entry?.content_state[key('startercode')]).toBe(pushedHash);
     expect(first.entry?.content_source?.[key('startercode')]).toBeUndefined();
     expect(await fs.readFile(path.join(root, 'lab1/part1/shared/data.csv'), 'utf8')).toBe('x,y');
+    // Only a push that uploads the directory checks Vocareum's copy.
+    expect(first.infos).toContainEqual(expect.stringContaining('the next push that uploads this directory checks Vocareum\'s copy first'));
+
+    // A push with no local edit uploads nothing, so it neither checks nor
+    // overwrites Vocareum's copy.
+    const unchanged = await push(makeConfig(first.entry, { dirs }));
+    expect(verify).not.toHaveBeenCalled();
+    expect(uploads).toEqual([]);
+    expect(unchanged.plan.hasChanges).toBe(false);
 
     // The next push of the directory (a local edit) verifies Vocareum's copy
     // first and refuses it while it differs.

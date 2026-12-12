@@ -2650,7 +2650,8 @@ export async function applyPull(
           result.sourcesDropped++;
           events.emit({
             level: 'info',
-            message: `${key}/: a linked file in it was not compared equal to Vocareum's copy; its next push checks Vocareum's copy first`,
+            message: `${key}/: a linked path in it was not proven equal to Vocareum's copy; ` +
+              `the next push that uploads this directory checks Vocareum's copy first`,
           });
         }
       }
