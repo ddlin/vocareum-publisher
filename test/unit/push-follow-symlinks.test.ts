@@ -975,4 +975,53 @@ describe('pull trust round trip (S11)', () => {
     expect(noop.blockedDirectories).toBeUndefined();
     expect(noop.changedDirectories ?? []).toEqual([]);
   });
+
+  /** `startercode/data` links to a folder outside the part (still inside the workspace). */
+  async function dirLinkLeavingPart(): Promise<PublishHistory> {
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
+    await writeFiles('shared/data', { 'a.csv': 'x,y' });
+    await link('../../../shared/data', 'lab1/part1/startercode/data');
+    return history({ [key('startercode')]: await localHash('startercode') });
+  }
+
+  it('I3: Vocareum edit under a directory link leaving the part drops trust; next push refuses layout-unverified', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    const pushed = await dirLinkLeavingPart();
+    const pushedHash = pushed.content_state[key('startercode')];
+
+    const first = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1', 'startercode/data/a.csv': 'x,z' });
+    expect(first.warnings).toContainEqual(expect.objectContaining({
+      code: 'symlink_skipped', data: expect.objectContaining({ path: 'startercode/data/a.csv', reason: 'escapes_part' }),
+    }));
+    expect(first.prompted).not.toHaveBeenCalled();
+    expect(first.entry?.content_state[key('startercode')]).toBe(pushedHash);
+    expect(first.entry?.content_source?.[key('startercode')]).toBeUndefined();
+    // Never written through the link.
+    expect(await fs.readFile(path.join(root, 'shared/data/a.csv'), 'utf8')).toBe('x,y');
+
+    await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
+    outcomes.startercode = { verified: false, check: 'mismatch', reason: 'hashes differ' };
+    const [refused] = await run(makeConfig(first.entry, { dirs }));
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(refused.blockedDirectories).toEqual([
+      { dir: 'startercode', reason: 'layout-unverified', check: 'mismatch', detail: 'hashes differ' },
+    ]);
+  });
+
+  it('I3: equal bytes under the directory link keep trust and stay skipped', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    const pushed = await dirLinkLeavingPart();
+
+    const first = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1', 'startercode/data/a.csv': 'x,y' });
+    // No comparison credit (D4): still an escapes_part skip.
+    expect(first.warnings).toContainEqual(expect.objectContaining({
+      code: 'symlink_skipped', data: expect.objectContaining({ path: 'startercode/data/a.csv', reason: 'escapes_part' }),
+    }));
+    expect(first.result.hashesRefreshed ?? 0).toBe(0);
+    // Trust kept: no source dropped, so the stored record still stands.
+    expect(first.result.sourcesDropped ?? 0).toBe(0);
+    if (first.entry !== undefined) {
+      expect(first.entry.content_source?.[key('startercode')]).toBe('push');
+    }
+  });
 });

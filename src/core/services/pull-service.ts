@@ -1456,7 +1456,25 @@ async function linkedFileEqualsRemote(
   const fs = await import('fs/promises');
   try {
     if (!(await fs.lstat(linkAbs)).isSymbolicLink()) { return false; }
-    const judged = await resolveFollowableLink(linkAbs, follow);
+  } catch {
+    return false;
+  }
+  return followedPathEqualsRemote(linkAbs, remote, follow);
+}
+
+/**
+ * Whether a local path, resolved through every link on it, follows by R1 and
+ * holds Vocareum's bytes. Read-only. Any doubt (a refusal, a directory, a
+ * missing file, a read error) is false.
+ */
+async function followedPathEqualsRemote(
+  localAbs: string,
+  remote: Buffer | string,
+  follow: FollowOptions,
+): Promise<boolean> {
+  const fs = await import('fs/promises');
+  try {
+    const judged = await resolveFollowableLink(localAbs, follow);
     if (!judged.ok) { return false; }
     const local = await fs.readFile(judged.targetAbs);
     return local.equals(Buffer.isBuffer(remote) ? remote : Buffer.from(remote));
@@ -1694,11 +1712,20 @@ export async function detectContentDrift(
         // A skipped remote file whose local path is a file link: unless the
         // link follows and its bytes equal Vocareum's, Vocareum's copy may
         // hold an edit no local hash describes, so the directory's stored
-        // hash is no longer trusted to describe Vocareum (D6).
-        const dropTrustUnlessEqual = async (remotePath: string, localPath: string, remote: Buffer | string): Promise<void> => {
+        // hash is no longer trusted to describe Vocareum (D6). A path that
+        // leaves the part through a directory link (`viaDirectoryLink`) is
+        // judged the same way on its full path (final review I3): equal bytes
+        // keep trust but earn no comparison credit (D4).
+        const dropTrustUnlessEqual = async (
+          remotePath: string, localPath: string, remote: Buffer | string, viaDirectoryLink = false,
+        ): Promise<void> => {
           const fsp = await import('fs/promises');
           const isLink = await fsp.lstat(localPath).then((st) => st.isSymbolicLink(), () => false);
-          if (!isLink || await linkedFileEqualsRemote(localPath, remote, follow)) { return; }
+          if (isLink) {
+            if (await linkedFileEqualsRemote(localPath, remote, follow)) { return; }
+          } else if (!viaDirectoryLink || await followedPathEqualsRemote(localPath, remote, follow)) {
+            return;
+          }
           const key = path.join(localBasePath, remotePath.split('/')[0]);
           if (Object.hasOwn(contentSource, key)) { trustDrops.add(key); }
         };
@@ -1726,7 +1753,7 @@ export async function detectContentDrift(
                 { code: 'symlink_skipped', data: { assignment: assignment.name, path: remotePath, reason: 'escapes_part' } });
               omittedDirs.add(remotePath.split('/')[0]);
               unsyncedSkips.push({ path: remotePath, reason: 'escapes_part', remote: true });
-              await dropTrustUnlessEqual(remotePath, localPath, remoteContent);
+              await dropTrustUnlessEqual(remotePath, localPath, remoteContent, true);
               continue;
             }
             // A link that resolves into a dot path (`alias -> ../.private`):
