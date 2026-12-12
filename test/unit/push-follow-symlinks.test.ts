@@ -1,7 +1,8 @@
 /**
  * Push follows symlinks (issue #34): planning refuses unsafe links per
- * directory and reports followed links (spec R1-R4, R6; scenarios S3, S8,
- * S12, S14, S15, S18).
+ * directory and reports followed links (spec R1-R6; scenarios S1, S3, S4, S8,
+ * S12, S14, S15, S18). The push-level tests run planPush -> a confirm-prompt
+ * stand-in -> executePush, so warnings can be ordered against the prompt.
  *
  * Change detection and the reconciler run against real temp trees; the API
  * modules are faked, and the root lister and `verify` are spies.
@@ -21,6 +22,13 @@ import { calculateDirectoryHash } from '../../src/utils/files';
 import { detectChangedDirectories, publishExcludePatterns } from '../../src/core/local-scan';
 import { DIAGNOSTIC_SEVERITY, DIRECTORY_BLOCKED_REASONS } from '../../src/core/diagnostics';
 import { ENVELOPE_SCHEMA_VERSION } from '../../src/core/report';
+import type { ServiceEvent } from '../../src/core/services/event-sink';
+import type { PushPlan, PushRequest } from '../../src/core/services/types';
+import type { PublishResult } from '../../src/types/state';
+import type { LockedSession } from '../../src/core/session';
+import type { SymlinkRefusalCase } from '../../src/utils/upload-tree';
+import { NonInteractivePrompter } from '../../src/core/services/context';
+import { planPush, executePush, blockedDirectoryMessage } from '../../src/core/services/push-service';
 
 const m = vi.hoisted(() => ({
   getCourse: vi.fn(),
@@ -29,6 +37,8 @@ const m = vi.hoisted(() => ({
   listParts: vi.fn(),
   getPart: vi.fn(),
   listRubrics: vi.fn(),
+  uploadContent: vi.fn(),
+  downloadContent: vi.fn(),
 }));
 
 vi.mock('../../src/api/courses', () => ({ getCourse: m.getCourse, updateCourse: vi.fn() }));
@@ -40,6 +50,18 @@ vi.mock('../../src/api/assignments', () => ({
 }));
 vi.mock('../../src/api/parts', () => ({ listParts: m.listParts, getPart: m.getPart, updatePart: vi.fn() }));
 vi.mock('../../src/api/rubrics', () => ({ listRubrics: m.listRubrics, createRubrics: vi.fn(), updateRubrics: vi.fn() }));
+vi.mock('../../src/api/content', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/api/content')>()),
+  uploadContent: m.uploadContent,
+  downloadContent: m.downloadContent,
+  listFiles: vi.fn().mockResolvedValue([]),
+  probeRemoteDirectory: vi.fn().mockResolvedValue('absent'),
+}));
+vi.mock('../../src/utils/git', () => ({
+  commitChanges: vi.fn(),
+  getCommitSha: vi.fn().mockResolvedValue('abc123'),
+  getGitUserName: vi.fn().mockResolvedValue('tester'),
+}));
 
 const ELITE: RootListing = { rawPages: [['resource/', 'work/']], complete: true };
 const OTHER_HASH = 'a'.repeat(64);
@@ -55,6 +77,7 @@ let resolver: PartLayoutResolver;
 let verify: ReturnType<typeof vi.fn>;
 let readRemote: ReturnType<typeof vi.fn>;
 let outcomes: Record<string, VerifyOutcome>;
+let uploads: Array<{ partId: string; dir: string; files: Record<string, Buffer> }>;
 
 async function writeFiles(rel: string, files: Record<string, string>): Promise<void> {
   for (const [name, content] of Object.entries(files)) {
@@ -86,6 +109,15 @@ beforeEach(async () => {
   m.listAssignments.mockResolvedValue([{ id: 'a1', name: 'Lab One' }]);
   m.listParts.mockResolvedValue([{ id: 'p1', seqnum: '0', name: 'p1', deleted: '0', labtype: 'Vocareum Elite' }]);
   m.listRubrics.mockResolvedValue([]);
+  uploads = [];
+  // Vocareum's copy is empty: the hidden-files guard passes every directory.
+  m.downloadContent.mockResolvedValue({});
+  m.uploadContent.mockImplementation(async (
+    _c: unknown, _course: string, _a: string, partId: string, dir: string, files: Record<string, Buffer>,
+  ) => {
+    uploads.push({ partId, dir, files });
+    return { succeeded: Object.keys(files), failed: [], directoryHash: '' };
+  });
 });
 
 afterEach(async () => {
@@ -423,4 +455,202 @@ describe('diagnostics registry', () => {
     expect(DIRECTORY_BLOCKED_REASONS).toContain('symlink');
     expect(ENVELOPE_SCHEMA_VERSION).toBe('1.3');
   });
+});
+
+// ── push: reporting followed links and refusals (spec R3, R5; Task 3) ─────────
+
+/** Stands in for the command's "Proceed with push?" between plan and execute. */
+const PROMPT: ServiceEvent = { level: 'info', message: '<<confirm prompt>>' };
+
+function pushContext(config: Config, events: ServiceEvent[]) {
+  return {
+    persistedConfig: config,
+    effectiveConfig: config,
+    configPath: path.join(root, 'vocareum.yaml'),
+    workspaceRoot: root,
+    events: { emit: (e: ServiceEvent) => { events.push(e); } },
+    prompter: new NonInteractivePrompter(),
+    client,
+    partLayouts: resolver,
+  };
+}
+
+async function planOnly(config: Config): Promise<{ plan: PushPlan; events: ServiceEvent[] }> {
+  await fs.writeFile(path.join(root, 'vocareum.yaml'), 'placeholder: true\n');
+  const events: ServiceEvent[] = [];
+  const p = await planPush(pushContext(config, events), { nonInteractive: true });
+  return { plan: p, events };
+}
+
+async function push(config: Config): Promise<{ plan: PushPlan; result: PublishResult; events: ServiceEvent[] }> {
+  await fs.writeFile(path.join(root, 'vocareum.yaml'), 'placeholder: true\n');
+  const events: ServiceEvent[] = [];
+  const ctx = pushContext(config, events);
+  const req: PushRequest = { nonInteractive: true };
+  const p = await planPush(ctx, req);
+  const confirm = vi.fn(async () => { events.push(PROMPT); return true; });
+  await confirm();
+  const session = { applyConfigUpdate: vi.fn(async () => undefined) } as unknown as LockedSession;
+  const result = await executePush(session, ctx, req, p);
+  return { plan: p, result, events };
+}
+
+const followedEvents = (events: ServiceEvent[]): ServiceEvent[] => events.filter((e) => e.code === 'symlink_followed');
+const blockedData = (events: ServiceEvent[]): Array<Record<string, unknown>> =>
+  events.filter((e) => e.code === 'directory_blocked').map((e) => e.data as Record<string, unknown>);
+const uploadedDirs = (): string[] => uploads.map((u) => `${u.partId}/${u.dir}`);
+
+describe('push reports followed links before the prompt and refused links as directory_blocked', () => {
+  it('S1 (push): symlink_followed with part in data is emitted before the confirm prompt', async () => {
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
+    await writeFiles('shared', { 'data.csv': 'x,y' });
+    await link('../../../shared/data.csv', 'lab1/part1/startercode/data.csv');
+    const run = await push(makeConfig(undefined, { dirs: ['startercode'] }));
+
+    const followed = followedEvents(run.events);
+    expect(followed).toEqual([{
+      level: 'warn',
+      code: 'symlink_followed',
+      message: expect.stringContaining('Vocareum will receive a copy of `shared/data.csv`, not a link'),
+      data: { assignment: 'Lab One', part: 'part1', directory: 'startercode', path: 'data.csv', target: 'shared/data.csv' },
+    }]);
+    expect(followed[0].message).toContain(path.join('lab1', 'part1', 'startercode'));
+    expect(run.events.indexOf(followed[0])).toBeLessThan(run.events.indexOf(PROMPT));
+    expect(followedEvents(run.events.slice(run.events.indexOf(PROMPT)))).toEqual([]);
+    expect(uploadedDirs()).toEqual(['p1/startercode']);
+  });
+
+  const secretShapes: Array<{ name: string; setup: () => Promise<void>; detail: string }> = [
+    {
+      name: 'env -> ../../.env (dot-target)',
+      setup: async () => { await fs.writeFile(path.join(root, '.env'), 'SECRET'); await link(path.join(root, '.env'), 'lab1/part1/startercode/env'); },
+      detail: 'dot-target: env',
+    },
+    {
+      name: 'cfg -> ../../vocareum.yaml (config-file)',
+      setup: async () => { await link(path.join(root, 'vocareum.yaml'), 'lab1/part1/startercode/cfg'); },
+      detail: 'config-file: cfg',
+    },
+    {
+      name: 'data -> ../../shared with shared/.env (dot-key)',
+      setup: async () => {
+        await writeFiles('shared', { 'ok.txt': 'ok', '.env': 'SECRET' });
+        await link(path.join(root, 'shared'), 'lab1/part1/startercode/data');
+      },
+      detail: 'dot-key: data/.env',
+    },
+    {
+      name: '.env -> ../../elsewhere/x (dot-key)',
+      setup: async () => { await writeFiles('elsewhere', { x: 'SECRET' }); await link(path.join(root, 'elsewhere', 'x'), 'lab1/part1/startercode/.env'); },
+      detail: 'dot-key: .env',
+    },
+  ];
+  for (const shape of secretShapes) {
+    it(`S4 (push): each secret shape is a directory_blocked symlink with detail; no upload call for that directory — ${shape.name}`, async () => {
+      await fs.writeFile(path.join(root, 'vocareum.yaml'), 'placeholder: true\n');
+      await writeFiles('lab1/part1', { 'startercode/a.py': '1', 'scripts/run.sh': 'echo' });
+      await shape.setup();
+      const run = await push(makeConfig(undefined));
+
+      expect(blockedData(run.events)).toEqual([
+        { part_id: 'p1', directory: 'startercode', reason: 'symlink', detail: shape.detail },
+      ]);
+      const blockedEvent = run.events.find((e) => e.code === 'directory_blocked');
+      const linkPath = shape.detail.split(': ')[1];
+      expect(blockedEvent?.message).toContain(`\`${linkPath}\``);
+      // Shown before the prompt as well, with the same text.
+      const planLine = run.events.find((e) => e.message === `Blocked (symlink): ${blockedEvent?.message}`);
+      expect(planLine).toBeDefined();
+      expect(run.events.indexOf(planLine as ServiceEvent)).toBeLessThan(run.events.indexOf(PROMPT));
+      expect(uploadedDirs()).toEqual(['p1/scripts']);
+      for (const u of uploads) {
+        for (const bytes of Object.values(u.files)) { expect(bytes.toString()).not.toContain('SECRET'); }
+      }
+      expect(run.result.success).toBe(false);
+      expect(followedEvents(run.events)).toEqual([]);
+    });
+  }
+
+  it('S14 (push): create path shows the warning and the block before the prompt; only the refused directory is held back', async () => {
+    m.listAssignments.mockResolvedValue([]);
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1', 'scripts/run.sh': 'echo' });
+    await writeFiles('shared', { 'data.csv': 'x,y' });
+    await link('../../../shared/data.csv', 'lab1/part1/startercode/data.csv');
+    await link(path.join(outside, 'id_rsa'), 'lab1/part1/scripts/key');
+    const { plan: p, events } = await planOnly(makeConfig(undefined, { create: true }));
+
+    expect(followedEvents(events)).toEqual([expect.objectContaining({
+      data: { assignment: 'Lab One', part: 'part1', directory: 'startercode', path: 'data.csv', target: 'shared/data.csv' },
+    })]);
+    const blockLines = events.filter((e) => e.message?.startsWith('Blocked (symlink):') === true);
+    expect(blockLines).toHaveLength(1);
+    expect(blockLines[0].message).toContain(path.join('lab1', 'part1', 'scripts'));
+    expect(blockLines[0].message).toContain('`key`');
+    const partIntent = p.intent.assignments[0].parts[0];
+    expect(Object.keys(partIntent.contentHashes)).toEqual(['startercode']);
+    expect(partIntent.contentHashes.startercode).toBe(await localHash('startercode'));
+    expect(partIntent.blockedDirectories).toEqual([{ dir: 'scripts', reason: 'symlink', detail: 'outside: key' }]);
+  });
+
+  it('S8 (push): nothing changed → no symlink_followed; a refused link in an unchanged directory is still reported', async () => {
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1', 'scripts/run.sh': 'echo' });
+    await writeFiles('shared', { 'data.csv': 'x,y' });
+    await link('../../../shared/data.csv', 'lab1/part1/startercode/data.csv');
+    const unchanged = { [key('startercode')]: await localHash('startercode') };
+    const nothing = await push(makeConfig(history(unchanged), { dirs: ['startercode'] }));
+    expect(uploads).toEqual([]);
+    expect(followedEvents(nothing.events)).toEqual([]);
+    expect(blockedData(nothing.events)).toEqual([]);
+
+    const state = { ...unchanged, [key('scripts')]: await localHash('scripts') };
+    await link('does-not-exist', 'lab1/part1/scripts/b');
+    const refused = await push(makeConfig(history(state)));
+    expect(uploads).toEqual([]);
+    expect(followedEvents(refused.events)).toEqual([]);
+    expect(blockedData(refused.events)).toEqual([
+      { part_id: 'p1', directory: 'scripts', reason: 'symlink', detail: 'broken: b' },
+    ]);
+  });
+
+  it('dedup: the same link seen by planning twice yields one symlink_followed', async () => {
+    // Two configured parts at one path: planning walks the same link for each.
+    m.listParts.mockResolvedValue([
+      { id: 'p1', seqnum: '0', name: 'p1', deleted: '0', labtype: 'Vocareum Elite' },
+      { id: 'p2', seqnum: '1', name: 'p2', deleted: '0', labtype: 'Vocareum Elite' },
+    ]);
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
+    await writeFiles('shared', { 'data.csv': 'x,y' });
+    await link('../../../shared/data.csv', 'lab1/part1/startercode/data.csv');
+    const { plan: p, events } = await planOnly(makeConfig(undefined, { dirs: ['startercode'], parts: ['part1', 'part1'] }));
+
+    const partActions = p.execution.reconciliation.assignments[0].parts;
+    expect(partActions.filter((a) => a.followedLinks?.startercode !== undefined)).toHaveLength(2);
+    expect(followedEvents(events)).toHaveLength(1);
+  });
+});
+
+describe('blockedDirectoryMessage for symlink refusals', () => {
+  const fixes: Record<SymlinkRefusalCase, string> = {
+    outside: 'point the link inside the repository at a non-dot path, or replace it with a copy',
+    'dot-target': 'point the link inside the repository at a non-dot path, or replace it with a copy',
+    'config-file': 'point the link inside the repository at a non-dot path, or replace it with a copy',
+    'dot-key': 'exclude the path with an exclude pattern on the link path, or remove it from the linked folder',
+    broken: 'fix or remove the link',
+    loop: 'fix or remove the link',
+    'not-a-file': 'fix or remove the link',
+    'not-a-directory': 'fix or remove the link',
+    'too-large': 'the links reach more than 20,000 files or 2 GiB; exclude part of the linked tree',
+  };
+  for (const [refusalCase, fix] of Object.entries(fixes)) {
+    it(`${refusalCase}: names the link path and says how to fix it`, () => {
+      const message = blockedDirectoryMessage(
+        { path: 'lab1', name: 'Lab One' },
+        { part: { path: 'part1' } as Part },
+        { dir: 'startercode', reason: 'symlink', detail: `${refusalCase}: sub/the link` },
+      );
+      expect(message).toContain(path.join('lab1', 'part1', 'startercode'));
+      expect(message).toContain('`sub/the link`');
+      expect(message).toContain(fix);
+    });
+  }
 });

@@ -60,8 +60,8 @@ vi.mock('../../src/core/reconciler', () => ({
   displayPlan: displayPlanMock,
 }));
 
-// utils/files: mock readFile (for configDigest) and calculateDirectoryHash
-// (fallback for create actions that have no reconciler-computed dirHashes).
+// utils/files: mock readFile (for configDigest). Planned directories carry
+// the reconciler's dirHashes; planPush never hashes on its own (#34).
 vi.mock('../../src/utils/files', () => ({
   pathExists: vi.fn().mockResolvedValue(true),
   readFile: vi.fn().mockResolvedValue('mock-config-yaml-content'),
@@ -719,6 +719,8 @@ describe('publish', () => {
               part: assignment.parts[0],
               contentChanged: true,
               changedDirectories: ['docs'],
+              // The reconciler hashes every planned directory (#34).
+              dirHashes: { docs: 'mock-dir-hash' },
               metadataChanged: true,
               reason: 'Content and settings changed',
             },
@@ -824,6 +826,8 @@ describe('publish', () => {
               part: assignment.parts[0],
               contentChanged: true,
               changedDirectories: ['docs'],
+              // The reconciler hashes every planned directory (#34).
+              dirHashes: { docs: 'mock-dir-hash' },
               metadataChanged: true,
               reason: 'Content and settings changed',
             },
@@ -921,6 +925,8 @@ describe('publish', () => {
               part: assignment.parts[0],
               contentChanged: true,
               changedDirectories: ['docs'],
+              // The reconciler hashes every planned directory (#34).
+              dirHashes: { docs: 'mock-dir-hash' },
               metadataChanged: true,
               reason: 'Content and settings changed',
             },

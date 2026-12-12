@@ -27,7 +27,7 @@ import { ROOT_LISTING_FAILED } from './course-architecture';
 import { createPartLayoutResolver, type PartLayout, type PartLayoutResolver } from './part-layout';
 import { isContentHash, isTrusted, sourceOf } from './provenance';
 import type { RemoteRead, RemoteReadArgs, VerifyDirectoryArgs, VerifyOutcome } from './layout-verification';
-import { guardDirectoryForHidden } from './hidden-guard';
+import { guardDirectoryForHidden, hiddenOutcomeBlock } from './hidden-guard';
 import { newZipPartState, type ZipPartState } from '../api/zip-directory';
 import { hashUploadTree, type FollowedLink, type FollowOptions } from '../utils/upload-tree';
 import { getCourse } from '../api/courses';
@@ -403,6 +403,8 @@ async function guardHiddenFiles(args: {
   baseDir: string;
   assignmentPath: string;
   partPath: string;
+  /** Absolute config path, for the walk's `config-file` rule. */
+  configPath?: string;
   allowHiddenReplace?: (target: HiddenReplaceTarget) => Promise<boolean>;
   /** Filled with each `hidden-files` refusal the callback allowed. */
   replaced: { dir: DirectoryType; paths: string[]; count: number }[];
@@ -417,6 +419,8 @@ async function guardHiddenFiles(args: {
       baseDir: args.baseDir,
       key: path.join(args.assignmentPath, args.partPath, dir),
       pushExcludePatterns: args.check.pushExcludePatterns,
+      assignmentPath: args.assignmentPath,
+      ...(args.configPath !== undefined ? { configPath: args.configPath } : {}),
       read: async (): Promise<RemoteRead | 'unproven'> => {
         if (args.layout.source === 'unproven') { return 'unproven'; }
         if (reused !== undefined) {
@@ -458,9 +462,7 @@ async function guardHiddenFiles(args: {
       }
     }
     delete args.dirHashes[dir];
-    args.blocked.push(outcome.reason === 'hidden-files'
-      ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count, copyable: outcome.copyable }
-      : { dir, reason: 'hidden-check-incomplete', detail: outcome.detail });
+    args.blocked.push(hiddenOutcomeBlock(dir, outcome));
   }
   return kept;
 }
@@ -847,6 +849,7 @@ export async function reconcile(
               baseDir,
               assignmentPath: configAssignment.path,
               partPath: configPart.path,
+              ...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
               allowHiddenReplace: options.allowHiddenReplace,
               replaced: hiddenReplaced,
               emptyAtPlan,

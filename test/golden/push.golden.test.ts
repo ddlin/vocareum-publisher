@@ -72,6 +72,14 @@ vi.mock('../../src/utils/files', async () => ({
   hashFileMap: (await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')).hashFileMap,
 }));
 
+// The hidden-files guard builds its upload map with the follow-aware walker
+// (#34); it sees the same mocked local tree the uploader reads.
+vi.mock('../../src/utils/upload-tree', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/utils/upload-tree')>()),
+  readUploadTree: async (dir: string, excludes: string[]) =>
+    ({ files: await mockReadDirectory(dir, excludes), followed: [] }),
+}));
+
 // ── git mock ──────────────────────────────────────────────────────────────────
 vi.mock('../../src/utils/git', () => ({
   getCommitSha: vi.fn().mockResolvedValue('abc1234abc1234abc1234abc1234abc1234abc1234'),

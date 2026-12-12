@@ -290,17 +290,26 @@ describe('push planning: the hidden-files guard refuses uploads that would delet
     expect(run.result.success).toBe(true);
   });
 
-  // #34 Task 3: H4 will expect a `symlink` refusal (dot-key: .env), not hidden-files (spec R7).
-  it.skip('H4: local .env is a symlink, remote has .env → no upload', async () => {
+  // Spec R7: a dot-named key brought in by a link never reaches the guard;
+  // the walk refuses the directory (R2, `dot-key`), naming the link.
+  it('H4: local .env is a symlink, remote has .env → no upload; refused as symlink dot-key (R7)', async () => {
     remote.p1.startercode = { 'a.py': '1', '.env': 'old' };
     await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
     await writeFiles('elsewhere', { 'env.real': 'x' });
     await fs.symlink(path.join(root, 'elsewhere', 'env.real'), path.join(root, 'lab1/part1/startercode/.env'));
     const { plan: p } = await plan(makeConfig(['startercode'], undefined));
 
-    expect(planBlocks(p)).toEqual([{ dir: 'startercode', reason: 'hidden-files', paths: ['.env'], count: 1, copyable: true }]);
+    expect(planBlocks(p)).toEqual([{ dir: 'startercode', reason: 'symlink', detail: 'dot-key: .env' }]);
     expect(p.execution.reconciliation.assignments[0].parts[0].changedDirectories ?? []).not.toContain('startercode');
     expect(p.intent.assignments[0].parts[0].contentHashes ?? {}).not.toHaveProperty('startercode');
+    // Refused before the guard: Vocareum's copy is never read for it.
+    expect(reads).toEqual([]);
+
+    const run = await push(makeConfig(['startercode'], undefined));
+    expect(uploads).toEqual([]);
+    expect(blocks(run.events)).toEqual([
+      { part_id: 'p1', directory: 'startercode', reason: 'symlink', detail: 'dot-key: .env' },
+    ]);
   });
 
   it('H5: remote dot path only nested (sub/.n), local has sub/a only → no upload; paths [sub/.n]', async () => {

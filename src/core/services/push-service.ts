@@ -30,7 +30,7 @@ import {
 import {
   createPartLayoutResolver, emitLayoutUnproven, type PartLayout, type PartLayoutResolver,
 } from '../part-layout';
-import { guardDirectoryForHidden } from '../hidden-guard';
+import { guardDirectoryForHidden, hiddenOutcomeBlock } from '../hidden-guard';
 import { newZipPartState, type ZipPartState } from '../../api/zip-directory';
 import { readRemoteDirectory, verifyDirectory, type RemoteRead, type VerifyOutcome } from '../layout-verification';
 import { resolveZipTimeoutMs } from '../../utils/zip-switches';
@@ -44,7 +44,8 @@ import {
   PUSH_INCOMPLETE_MARKER,
   INCOMPLETE_PULL_MARKER,
 } from '../local-scan';
-import { calculateDirectoryHash, readFile as readTextFile } from '../../utils/files';
+import { readFile as readTextFile } from '../../utils/files';
+import type { SymlinkRefusalCase } from '../../utils/upload-tree';
 import { copyAssignment, getAssignment, updateAssignment } from '../../api/assignments';
 import { updateCourse } from '../../api/courses';
 import { getPart, updatePart } from '../../api/parts';
@@ -224,6 +225,53 @@ import {
 } from '../payload-helpers';
 import { writePartSettingsWithFallback } from './part-settings-writer';
 
+/** What each refused-link case means, and the one way out the spec gives for it (R3). */
+const SYMLINK_REFUSALS: Record<SymlinkRefusalCase, { what: string; fix: string }> = {
+  outside: {
+    what: 'points outside the repository',
+    fix: 'point the link inside the repository at a non-dot path, or replace it with a copy',
+  },
+  'dot-target': {
+    what: 'points at a dot-named path, which push never uploads through a link',
+    fix: 'point the link inside the repository at a non-dot path, or replace it with a copy',
+  },
+  'config-file': {
+    what: 'points at the workspace config file',
+    fix: 'point the link inside the repository at a non-dot path, or replace it with a copy',
+  },
+  'dot-key': {
+    what: 'is a dot-named path brought in by a link, which push never uploads (it may hold secrets)',
+    fix: 'exclude the path with an exclude pattern on the link path, or remove it from the linked folder',
+  },
+  broken: { what: 'is a broken link', fix: 'fix or remove the link' },
+  loop: { what: 'is a link that loops back into its own tree', fix: 'fix or remove the link' },
+  'not-a-file': { what: 'points at something that is neither a file nor a directory', fix: 'fix or remove the link' },
+  'not-a-directory': { what: 'is a synced directory that links to a file', fix: 'fix or remove the link' },
+  'too-large': {
+    what: 'brings in too much through links',
+    fix: 'the links reach more than 20,000 files or 2 GiB; exclude part of the linked tree',
+  },
+};
+
+/**
+ * The message for a `symlink` refusal. `detail` is `"<case>: <link path>"`
+ * (local-scan's `symlinkBlock`); the case has no colon, so the first `: `
+ * splits it even when the path holds one.
+ */
+function symlinkBlockedMessage(dirKey: string, detail: string | undefined): string {
+  const raw = detail ?? '';
+  const at = raw.indexOf(': ');
+  const refusalCase = (at >= 0 ? raw.slice(0, at) : raw) as SymlinkRefusalCase;
+  const linkPath = at >= 0 ? raw.slice(at + 2) : '';
+  const known = Object.hasOwn(SYMLINK_REFUSALS, refusalCase) ? SYMLINK_REFUSALS[refusalCase] : undefined;
+  const what = known?.what ?? `was refused (${refusalCase || 'unknown'})`;
+  const fix = known?.fix ?? 'fix or remove the link';
+  // A synced directory that is itself a link is named by its key.
+  const subject = linkPath === '.' ? 'the directory itself, a link,' : `\`${linkPath}\``;
+  return `Not pushing ${dirKey}: ${subject} ${what}, so nothing in this directory is uploaded. ` +
+    `To proceed: ${fix}.`;
+}
+
 /**
  * The message for one refused directory. Shared by the plan summary and the
  * execute-time `directory_blocked`, so the user confirms against the same text
@@ -292,6 +340,9 @@ export function blockedDirectoryMessage(
     return `Not pushing ${dirKey}: vocgit could not finish checking Vocareum's copy for dot-named files ` +
       `(${detail}), so it cannot tell whether uploading would delete any.${advice}` +
       (options.createdThisRun === true ? ` ${pushAgain}` : '');
+  }
+  if (block.reason === 'symlink') {
+    return symlinkBlockedMessage(dirKey, block.detail);
   }
   if (block.reason === 'changed-since-plan') {
     // Planned empty, so the guard never read Vocareum's copy (FW5).
@@ -432,7 +483,38 @@ function directoryBlockedData(partId: string, block: BlockedDirectory): Record<s
   return {
     part_id: partId, directory: block.dir, reason: block.reason,
     ...(block.reason === 'hidden-files' ? { paths: block.paths ?? [], count: block.count ?? 0 } : {}),
+    ...(block.reason === 'symlink' ? { detail: block.detail ?? '' } : {}),
   };
+}
+
+/**
+ * One `symlink_followed` per (assignment, part, directory, link path) per
+ * run (spec R5). `seen` holds the keys already emitted this run, so a link
+ * planning meets twice is warned once.
+ */
+function emitFollowedLinks(
+  assignment: { path: string; name: string },
+  partAction: Pick<PartAction, 'part' | 'followedLinks'>,
+  events: EventSink,
+  seen: Set<string>,
+): void {
+  const partPath = partAction.part.path.replace(/\\/g, '/');
+  const byDir = partAction.followedLinks ?? {};
+  for (const dir of Object.keys(byDir).sort() as DirectoryType[]) {
+    for (const link of byDir[dir] ?? []) {
+      const dedupKey = `${assignment.name}\0${partPath}\0${dir}\0${link.path}`;
+      if (seen.has(dedupKey)) { continue; }
+      seen.add(dedupKey);
+      const dirKey = path.join(assignment.path, partAction.part.path, dir);
+      const linkKey = link.path === '.' ? dirKey : path.join(dirKey, link.path);
+      events.emit({
+        level: 'warn',
+        code: 'symlink_followed',
+        message: `Following the symlink ${linkKey}: Vocareum will receive a copy of \`${link.target}\`, not a link.`,
+        data: { assignment: assignment.name, part: partPath, directory: dir, path: link.path, target: link.target },
+      });
+    }
+  }
 }
 
 /**
@@ -651,8 +733,12 @@ export async function planPush(
   // Refused directories are listed always, not only under --verbose/--dry-run,
   // so the reason is on screen before "Proceed with push?". Uncoded on purpose:
   // the execute-time directory_blocked is the diagnostic; a plan line is not.
+  // Followed links are warned here too, for the directories this push will
+  // upload (spec R5): the reconciler already narrowed `followedLinks` to them.
+  const followedSeen = new Set<string>();
   for (const action of reconPlan.assignments) {
     for (const partAction of action.parts) {
+      emitFollowedLinks(action.assignment, partAction, events, followedSeen);
       for (const block of partAction.blockedDirectories ?? []) {
         events.emit({
           level: 'warn',
@@ -746,35 +832,20 @@ export async function planPush(
       // here and in execution, uses it (spec "Push": execution never resolves L).
       const layout = intentLayout(workingConfig, partAction);
 
-      // Per-directory content hashes — real values using the same exclude
-      // patterns the uploader will use, so plan-hash == post-upload hash.
-      // When the reconciler already computed the hash during change detection
-      // (partAction.dirHashes), reuse it directly to avoid a second filesystem
-      // traversal. The reconciler hashes create actions too (#34); the fallback
-      // below covers an action that arrives without one.
+      // Per-directory content hashes: the reconciler's walk, on update and
+      // create alike (#34), so the followed links reported above are exactly
+      // the ones these hashes cover. Nothing is hashed after the plan is
+      // shown: a walk here could follow a link nobody was warned about.
       const contentHashes: Record<string, string> = {};
       for (const dir of partAction.changedDirectories ?? []) {
         const dirKey = path.join(action.assignment.path, partAction.part.path, dir);
-        const localDirPath = path.resolve(workspaceRoot, dirKey);
-        // Fail-closed: a plan with an unreadable directory has uncapturable
+        // Fail-closed: a plan without a real hash has uncapturable
         // preconditions and must not be executed or cached.
-        let hash: string;
-        if (partAction.dirHashes?.[dir] !== undefined) {
-          // Reuse the hash the reconciler already computed — same excludePatterns,
-          // same calculateDirectoryHash call, so the value is identical.
-          hash = partAction.dirHashes[dir];
-        } else {
-          try {
-            hash = await calculateDirectoryHash(localDirPath, effectiveExcludePatterns, {
-              workspaceRoot,
-              configPath: path.resolve(workspaceRoot, configPath),
-              assignmentPath: action.assignment.path,
-            });
-          } catch (err) {
-            throw new Error(
-              `Cannot compute push preconditions: failed to hash directory "${dirKey}": ${err instanceof Error ? err.message : String(err)}`
-            );
-          }
+        const hash = partAction.dirHashes?.[dir];
+        if (hash === undefined) {
+          throw new Error(
+            `Cannot compute push preconditions: failed to hash directory "${dirKey}": planning recorded no hash for it`
+          );
         }
         contentHashes[dir] = hash;
         preconditionContentHashes[dirKey] = hash;
@@ -1828,6 +1899,8 @@ export async function executePush(
               baseDir: workspaceRoot,
               key: markedKey,
               pushExcludePatterns: publishExcludePatterns(workingConfig),
+              configPath: path.resolve(workspaceRoot, configPath),
+              assignmentPath: action.assignment.path,
               read: async (): Promise<RemoteRead | 'unproven'> => {
                 createdReadLayout ??= executionLayouts().resolve({
                   labtype: partAction.part.settings?.labtype,
@@ -1852,9 +1925,7 @@ export async function executePush(
               },
             });
             if (!outcome.ok) {
-              const block: BlockedDirectory = outcome.reason === 'hidden-files'
-                ? { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count, copyable: outcome.copyable }
-                : { dir, reason: 'hidden-check-incomplete', detail: outcome.detail };
+              const block = hiddenOutcomeBlock(dir, outcome);
               const message = blockedDirectoryMessage(
                 action.assignment, partAction, block, { createdThisRun: true },
               );

@@ -4,16 +4,16 @@ import * as os from 'os';
 import * as path from 'path';
 
 const readDirStub = vi.hoisted(() => ({ fn: null as null | (() => Promise<Record<string, Buffer>>) }));
-vi.mock('../../src/utils/files', async (orig) => {
-  const actual = await orig<typeof import('../../src/utils/files')>();
+vi.mock('../../src/utils/upload-tree', async (orig) => {
+  const actual = await orig<typeof import('../../src/utils/upload-tree')>();
   return {
     ...actual,
-    readDirectory: (d: string, e: string[]) =>
-      readDirStub.fn ? readDirStub.fn() : actual.readDirectory(d, e),
+    readUploadTree: async (...args: Parameters<typeof actual.readUploadTree>) =>
+      readDirStub.fn ? { files: await readDirStub.fn(), followed: [] } : actual.readUploadTree(...args),
   };
 });
 
-import { checkHiddenFiles } from '../../src/core/hidden-guard';
+import { checkHiddenFiles, guardDirectoryForHidden, hiddenOutcomeBlock, uploadMapPaths } from '../../src/core/hidden-guard';
 import type { RemoteRead } from '../../src/core/layout-verification';
 
 const dirs: string[] = [];
@@ -45,16 +45,25 @@ describe('hidden guard core', () => {
       .toEqual({ ok: true });
   });
 
-  it('H3w: readDirectory keys with backslashes are normalised', async () => {
+  it('H3w: upload-map keys with backslashes are normalised', async () => {
     readDirStub.fn = async () => ({ 'sub\\.n': Buffer.from('x') });
     expect(await checkHiddenFiles({ remote: remote('sub/.n'), dirAbs: '/nope', pushExcludePatterns: [] }))
       .toEqual({ ok: true });
   });
 
-  it('H4: local .env is a symlink, remote .env -> hidden-files', async () => {
+  it('H4: local .env is a symlink, remote .env -> refused symlink dot-key, no map (spec R7)', async () => {
     const d = await mk({ 'real.txt': 'a', '.env': { link: 'real.txt' } });
     const r = await checkHiddenFiles({ remote: remote('.env'), dirAbs: d, pushExcludePatterns: [] });
-    expect(r).toEqual({ ok: false, reason: 'hidden-files', paths: ['.env'], count: 1, copyable: true });
+    expect(r).toEqual({ ok: false, reason: 'symlink', refusal: { case: 'dot-key', path: '.env' } });
+  });
+
+  it('uploadMapPaths: a followed link\'s key is in the map; a refused walk returns no set (spec R7)', async () => {
+    const d = await mk({ 'real.txt': 'a', 'sub/alias.txt': { link: '../real.txt' } });
+    expect(await uploadMapPaths(d, [], { workspaceRoot: d }))
+      .toEqual({ paths: new Set(['real.txt', 'sub/alias.txt']) });
+    await fs.symlink('missing', path.join(d, 'broken'));
+    expect(await uploadMapPaths(d, [], { workspaceRoot: d }))
+      .toEqual({ refusal: { case: 'broken', path: 'broken' } });
   });
 
   it('H5: remote sub/.n, local sub/a only', async () => {
@@ -92,6 +101,20 @@ describe('hidden guard core', () => {
     const r = await checkHiddenFiles({ remote: remote(...many), dirAbs: d, pushExcludePatterns: [] });
     expect(r).toMatchObject({ ok: false, reason: 'hidden-files', count: 25 });
     if (!r.ok && r.reason === 'hidden-files') { expect(r.paths).toHaveLength(20); }
+  });
+
+  it('guardDirectoryForHidden: a refused walk is a symlink verdict, Vocareum is not read, and it maps to a symlink block', async () => {
+    const ws = await mk({ 'vocareum.yaml': 'x', 'lab/p/startercode/a.py': '1', 'lab/p/startercode/cfg': { link: '../../../vocareum.yaml' } });
+    const read = vi.fn();
+    const outcome = await guardDirectoryForHidden({
+      baseDir: ws, key: path.join('lab', 'p', 'startercode'), pushExcludePatterns: [], read,
+      configPath: path.join(ws, 'vocareum.yaml'), assignmentPath: 'lab',
+    });
+    expect(outcome).toEqual({ ok: false, reason: 'symlink', refusal: { case: 'config-file', path: 'cfg' } });
+    expect(read).not.toHaveBeenCalled();
+    if (outcome.ok) { throw new Error('unreachable'); }
+    expect(hiddenOutcomeBlock('startercode', outcome))
+      .toEqual({ dir: 'startercode', reason: 'symlink', detail: 'config-file: cfg' });
   });
 
   it('remote ok:false or unproven -> hidden-check-incomplete', async () => {
