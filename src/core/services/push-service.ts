@@ -43,9 +43,10 @@ import {
   excludePatternDiagnostics,
   PUSH_INCOMPLETE_MARKER,
   INCOMPLETE_PULL_MARKER,
+  symlinkBlock,
 } from '../local-scan';
-import { readFile as readTextFile } from '../../utils/files';
-import type { SymlinkRefusalCase } from '../../utils/upload-tree';
+import { readFile as readTextFile, hashFileMap } from '../../utils/files';
+import { readUploadTree, SymlinkRefusedError, type FollowOptions, type SymlinkRefusalCase } from '../../utils/upload-tree';
 import { copyAssignment, getAssignment, updateAssignment } from '../../api/assignments';
 import { updateCourse } from '../../api/courses';
 import { getPart, updatePart } from '../../api/parts';
@@ -55,7 +56,7 @@ import { PEER_REVIEW_DATE_KEYS } from '../../utils/known-settings';
 import { ForbiddenError } from '../../api/client';
 import { UsageError } from '../../utils/command-failure';
 import { mapParts } from '../mapper';
-import { readDirectory as readLocalDirectory, syncDirectory } from '../uploader';
+import { syncDirectory } from '../uploader';
 import { listDirectoryBounded, listFiles, probeRemoteDirectory } from '../../api/content';
 import { commitChanges, getCommitSha, getGitUserName } from '../../utils/git';
 import { mapAssignmentSettings, mapPartSettings } from '../../utils/settings';
@@ -344,6 +345,11 @@ export function blockedDirectoryMessage(
   if (block.reason === 'symlink') {
     return symlinkBlockedMessage(dirKey, block.detail);
   }
+  if (block.reason === 'changed-since-plan' && block.detail === 'content-changed') {
+    // The re-walk after the prompt hashed differently from the plan (G5).
+    return `Not pushing \`${dirKey}\`: its files changed after the plan was shown. ` +
+      'Run `vocgit push` again to review and push the current files.';
+  }
   if (block.reason === 'changed-since-plan') {
     // Planned empty, so the guard never read Vocareum's copy (FW5).
     return `Not pushing ${dirKey}: it had no files to upload when this push was planned, so ` +
@@ -484,6 +490,8 @@ function directoryBlockedData(partId: string, block: BlockedDirectory): Record<s
     part_id: partId, directory: block.dir, reason: block.reason,
     ...(block.reason === 'hidden-files' ? { paths: block.paths ?? [], count: block.count ?? 0 } : {}),
     ...(block.reason === 'symlink' ? { detail: block.detail ?? '' } : {}),
+    // FW5's planned-empty case carries no detail; the hash mismatch does.
+    ...(block.reason === 'changed-since-plan' && block.detail !== undefined ? { detail: block.detail } : {}),
   };
 }
 
@@ -895,7 +903,7 @@ export async function planPush(
             const dirKey = path.join(action.assignment.path, partAction.part.path, dir);
             const localDirPath = path.resolve(workspaceRoot, dirKey);
             let remoteFiles: Awaited<ReturnType<typeof listFiles>>;
-            let localFiles: Awaited<ReturnType<typeof readLocalDirectory>>;
+            let localFiles: Record<string, Buffer>;
             try {
               [remoteFiles, localFiles] = await Promise.all([
                 listFiles(
@@ -907,7 +915,16 @@ export async function planPush(
                   layout.apiArchitecture,
                   layout.layoutSource,
                 ),
-                readLocalDirectory(localDirPath, effectiveExcludePatterns),
+                // The follow-aware walk: a followed link's key is uploaded,
+                // so it must not be planned as a remote file to delete.
+                readUploadTree(localDirPath, effectiveExcludePatterns, {
+                  workspaceRoot,
+                  configPath: path.resolve(workspaceRoot, configPath),
+                  assignmentPath: action.assignment.path,
+                }).then((walked) => {
+                  if (walked.refusal !== undefined) { throw new SymlinkRefusedError(walked.refusal); }
+                  return walked.files;
+                }),
               ]);
             } catch (err) {
               throw new Error(
@@ -1951,26 +1968,48 @@ export async function executePush(
           try {
             const dirKey = path.join(action.assignment.path, partAction.part.path, dir);
             const localDirPath = path.resolve(workspaceRoot, dirKey);
-            await assertConfinedToWorkspace(workspaceRoot, localDirPath);
             // Use the effective (working) config exclude patterns so org-level
             // patterns added via hierarchy apply to both hashing and upload.
             const effectiveExcludePatterns = publishExcludePatterns(workingConfig);
-            const localFiles = await readLocalDirectory(
-              localDirPath,
-              effectiveExcludePatterns,
-            );
-            // Planned empty, the guard never read Vocareum's copy. A file
-            // added since (while "Proceed with push?" waited) would make this
-            // a reset:1 upload nobody checked for remote dot paths (FW5).
-            if (partIntent.emptyAtPlan?.includes(dir) === true && Object.keys(localFiles).length > 0) {
-              const block: BlockedDirectory = { dir, reason: 'changed-since-plan' };
-              const message = blockedDirectoryMessage(action.assignment, partAction, block);
+            // Walk again after "Proceed with push?": this map is both what is
+            // compared with the plan and what is uploaded (spec G5, R4). The
+            // links were reported at planning; nothing is re-warned here.
+            const follow: FollowOptions = {
+              workspaceRoot,
+              configPath: path.resolve(workspaceRoot, configPath),
+              assignmentPath: action.assignment.path,
+            };
+            const walked = await readUploadTree(localDirPath, effectiveExcludePatterns, follow);
+            const localFiles = walked.files;
+            // A refused link (retargeted during the prompt) is the planning
+            // refusal; a planned-empty directory that gained files is FW5;
+            // any other difference from the confirmed hash is content-changed.
+            let changedBlock: BlockedDirectory | undefined;
+            if (walked.refusal !== undefined) {
+              changedBlock = symlinkBlock(dir, walked.refusal);
+            } else if (partIntent.emptyAtPlan?.includes(dir) === true && Object.keys(localFiles).length > 0) {
+              // Planned empty, the guard never read Vocareum's copy. A file
+              // added since would make this a reset:1 upload nobody checked
+              // for remote dot paths (FW5).
+              changedBlock = { dir, reason: 'changed-since-plan' };
+            } else if (hashFileMap(localFiles) !== partIntent.contentHashes[dir]) {
+              changedBlock = { dir, reason: 'changed-since-plan', detail: 'content-changed' };
+            }
+            if (changedBlock === undefined) {
+              // After the walk, as planning's guard does, so a directory
+              // linked out of the workspace is reported as the walk's
+              // `outside` refusal above rather than thrown here.
+              await assertConfinedToWorkspace(workspaceRoot, localDirPath);
+            } else {
+              const message = blockedDirectoryMessage(action.assignment, partAction, changedBlock);
               events.emit({
                 level: 'error',
                 code: 'directory_blocked',
                 message,
-                data: directoryBlockedData(partId, block),
+                data: directoryBlockedData(partId, changedBlock),
               });
+              // Nothing was sent: the stored hash and source stay as they
+              // were, so the next push plans the directory again.
               result.failed.push({ type: 'file', id: dirKey, error: message });
               result.success = false;
               if (abortOnError) { shouldAbort = true; break assignmentLoop; }
@@ -2001,6 +2040,9 @@ export async function executePush(
                 architecture: partIntent.apiArchitecture,
                 layoutSource: partIntent.layoutSource,
                 workspaceRoot,
+                // The bytes just compared with the plan: never read again.
+                files: localFiles,
+                follow,
               },
               events,
             );

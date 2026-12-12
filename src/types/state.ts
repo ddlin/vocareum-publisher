@@ -8,7 +8,7 @@ import type { Assignment, Part, DirectoryType, Config } from './config';
 import type { RubricSyncPlan, RemoteRubric } from './api';
 import type { DirectoryBlockedReason } from '../core/diagnostics';
 import type { ContentSource, LayoutSource } from '../core/provenance';
-import type { FollowedLink } from '../utils/upload-tree';
+import type { FollowedLink, FollowOptions } from '../utils/upload-tree';
 
 /**
  * A directory push refuses to upload, and why. `dir` is the path within the
@@ -362,6 +362,18 @@ export interface UploadOptions {
   concurrency?: number;
   /** Absolute confinement boundary for local reads (defaults to cwd) */
   workspaceRoot?: string;
+  /**
+   * The upload map, already walked and checked against the plan's hash. When
+   * given, it is what is uploaded and hashed: the directory is not read again,
+   * so the bytes sent are the bytes the caller compared (spec G5).
+   */
+  files?: Record<string, Buffer>;
+  /**
+   * How links are judged when the uploader walks the directory itself (no
+   * `files`). Defaults to `{ workspaceRoot }`; push passes the config path and
+   * assignment path, as planning does.
+   */
+  follow?: FollowOptions;
   /** Course workspace architecture — determines API path prefix for file listing */
   architecture?: 'elite' | 'container';
   /** How `architecture` was established (the push intent's `layoutSource`). */

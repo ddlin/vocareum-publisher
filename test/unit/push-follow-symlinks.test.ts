@@ -18,7 +18,7 @@ import type { RootListing } from '../../src/core/course-architecture';
 import type { VerifyOutcome } from '../../src/core/layout-verification';
 import { reconcile } from '../../src/core/reconciler';
 import { createPartLayoutResolver, type PartLayoutResolver } from '../../src/core/part-layout';
-import { calculateDirectoryHash } from '../../src/utils/files';
+import { calculateDirectoryHash, hashFileMap } from '../../src/utils/files';
 import { detectChangedDirectories, publishExcludePatterns } from '../../src/core/local-scan';
 import { DIAGNOSTIC_SEVERITY, DIRECTORY_BLOCKED_REASONS } from '../../src/core/diagnostics';
 import { ENVELOPE_SCHEMA_VERSION } from '../../src/core/report';
@@ -29,6 +29,7 @@ import type { LockedSession } from '../../src/core/session';
 import type { SymlinkRefusalCase } from '../../src/utils/upload-tree';
 import { NonInteractivePrompter } from '../../src/core/services/context';
 import { planPush, executePush, blockedDirectoryMessage } from '../../src/core/services/push-service';
+import { listFiles } from '../../src/api/content';
 
 const m = vi.hoisted(() => ({
   getCourse: vi.fn(),
@@ -475,20 +476,24 @@ function pushContext(config: Config, events: ServiceEvent[]) {
   };
 }
 
-async function planOnly(config: Config): Promise<{ plan: PushPlan; events: ServiceEvent[] }> {
+async function planOnly(config: Config, req: Partial<PushRequest> = {}): Promise<{ plan: PushPlan; events: ServiceEvent[] }> {
   await fs.writeFile(path.join(root, 'vocareum.yaml'), 'placeholder: true\n');
   const events: ServiceEvent[] = [];
-  const p = await planPush(pushContext(config, events), { nonInteractive: true });
+  const p = await planPush(pushContext(config, events), { nonInteractive: true, ...req });
   return { plan: p, events };
 }
 
-async function push(config: Config): Promise<{ plan: PushPlan; result: PublishResult; events: ServiceEvent[] }> {
+async function push(
+  config: Config,
+  opts: { duringPrompt?: () => Promise<void> } = {},
+): Promise<{ plan: PushPlan; result: PublishResult; events: ServiceEvent[] }> {
   await fs.writeFile(path.join(root, 'vocareum.yaml'), 'placeholder: true\n');
   const events: ServiceEvent[] = [];
   const ctx = pushContext(config, events);
   const req: PushRequest = { nonInteractive: true };
   const p = await planPush(ctx, req);
-  const confirm = vi.fn(async () => { events.push(PROMPT); return true; });
+  // The user edits the workspace while "Proceed with push?" waits.
+  const confirm = vi.fn(async () => { events.push(PROMPT); await opts.duringPrompt?.(); return true; });
   await confirm();
   const session = { applyConfigUpdate: vi.fn(async () => undefined) } as unknown as LockedSession;
   const result = await executePush(session, ctx, req, p);
@@ -653,4 +658,185 @@ describe('blockedDirectoryMessage for symlink refusals', () => {
       expect(message).toContain(fix);
     });
   }
+});
+
+// ── push execution: re-walk after the prompt, upload the walked map (spec G5, R4; Task 4) ──
+
+const changedMessage = (dir: DirectoryType): string =>
+  `Not pushing \`${key(dir)}\`: its files changed after the plan was shown. ` +
+  'Run `vocgit push` again to review and push the current files.';
+
+describe('push execution re-walks each directory and uploads exactly what it hashed', () => {
+  async function linkedStartercode(): Promise<void> {
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1', 'scripts/run.sh': 'echo' });
+    await writeFiles('shared', { 'data.csv': 'x,y' });
+    await link('../../../shared/data.csv', 'lab1/part1/startercode/data.csv');
+  }
+  const bothChanged = (): PublishHistory => history({ [key('startercode')]: OTHER_HASH, [key('scripts')]: OTHER_HASH });
+
+  it('S19: target bytes changed between plan and execution → changed-since-plan, not uploaded, other directories proceed', async () => {
+    await linkedStartercode();
+    const run = await push(makeConfig(bothChanged()), {
+      duringPrompt: async () => { await fs.writeFile(path.join(root, 'shared', 'data.csv'), 'edited'); },
+    });
+
+    expect(uploadedDirs()).toEqual(['p1/scripts']);
+    expect(blockedData(run.events)).toEqual([
+      { part_id: 'p1', directory: 'startercode', reason: 'changed-since-plan', detail: 'content-changed' },
+    ]);
+    const blocked = run.events.find((e) => e.code === 'directory_blocked');
+    expect(blocked?.level).toBe('error');
+    expect(blocked?.message).toBe(changedMessage('startercode'));
+    expect(run.events.indexOf(blocked as ServiceEvent)).toBeGreaterThan(run.events.indexOf(PROMPT));
+    expect(run.result.success).toBe(false);
+    expect(run.result.failed).toEqual([{ type: 'file', id: key('startercode'), error: changedMessage('startercode') }]);
+    // Nothing was sent: the stored hash stays where it was, so the next push plans it again.
+    expect(run.result.contentState[key('startercode')]).toBe(OTHER_HASH);
+    expect(run.result.contentState[key('scripts')]).toBe(await localHash('scripts'));
+    // The warning was shown once, before the prompt; execution does not repeat it.
+    expect(followedEvents(run.events)).toHaveLength(1);
+    expect(followedEvents(run.events.slice(run.events.indexOf(PROMPT)))).toEqual([]);
+  });
+
+  it('S19b: link retargeted outside the workspace during the prompt → symlink outside at execution, not uploaded', async () => {
+    await linkedStartercode();
+    const run = await push(makeConfig(bothChanged()), {
+      duringPrompt: async () => {
+        await fs.rm(path.join(root, 'lab1/part1/startercode/data.csv'));
+        await link(path.join(outside, 'id_rsa'), 'lab1/part1/startercode/data.csv');
+      },
+    });
+
+    expect(uploadedDirs()).toEqual(['p1/scripts']);
+    for (const u of uploads) {
+      for (const bytes of Object.values(u.files)) { expect(bytes.toString()).not.toContain('secret'); }
+    }
+    expect(blockedData(run.events)).toEqual([
+      { part_id: 'p1', directory: 'startercode', reason: 'symlink', detail: 'outside: data.csv' },
+    ]);
+    const blocked = run.events.find((e) => e.code === 'directory_blocked');
+    expect(blocked?.message).toContain('`data.csv`');
+    expect(run.result.success).toBe(false);
+    expect(run.result.failed).toEqual([expect.objectContaining({ type: 'file', id: key('startercode') })]);
+    expect(run.result.contentState[key('startercode')]).toBe(OTHER_HASH);
+  });
+
+  it('Review Focus 1: a regular file edited during the prompt → changed-since-plan with the content-changed message; a second push succeeds', async () => {
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1', 'scripts/run.sh': 'echo' });
+    const config = makeConfig(bothChanged());
+    const first = await push(config, {
+      duringPrompt: async () => { await fs.writeFile(path.join(root, 'lab1/part1/startercode/a.py'), '2'); },
+    });
+    expect(blockedData(first.events)).toEqual([
+      { part_id: 'p1', directory: 'startercode', reason: 'changed-since-plan', detail: 'content-changed' },
+    ]);
+    expect(first.events.find((e) => e.code === 'directory_blocked')?.message).toBe(changedMessage('startercode'));
+    expect(uploadedDirs()).toEqual(['p1/scripts']);
+
+    uploads = [];
+    const second = await push(config);
+    expect(second.result.success).toBe(true);
+    expect(blockedData(second.events)).toEqual([]);
+    const sc = uploads.find((u) => u.dir === 'startercode');
+    expect(sc?.files['a.py'].toString()).toBe('2');
+  });
+
+  it('a file added to a directory planned empty keeps the FW5 message (no detail)', async () => {
+    await writeFiles('lab1/part1', { 'scripts/run.sh': 'echo' });
+    await fs.mkdir(path.join(root, 'lab1/part1/startercode'), { recursive: true });
+    const run = await push(makeConfig(bothChanged()), {
+      duringPrompt: async () => { await writeFiles('lab1/part1', { 'startercode/new.py': 'x' }); },
+    });
+    expect(blockedData(run.events)).toEqual([{ part_id: 'p1', directory: 'startercode', reason: 'changed-since-plan' }]);
+    expect(run.events.find((e) => e.code === 'directory_blocked')?.message).toMatch(/had no files to upload when this push was planned/);
+    expect(uploadedDirs()).toEqual(['p1/scripts']);
+  });
+
+  it('S6: link deleted locally → next push uploads without it', async () => {
+    await linkedStartercode();
+    const pushed = { [key('startercode')]: await localHash('startercode') };
+    await fs.rm(path.join(root, 'lab1/part1/startercode/data.csv'));
+    const run = await push(makeConfig(history(pushed), { dirs: ['startercode'] }));
+    expect(run.result.success).toBe(true);
+    expect(uploads).toHaveLength(1);
+    expect(Object.keys(uploads[0].files)).toEqual(['a.py']);
+    expect(run.result.contentState[key('startercode')]).toBe(await localHash('startercode'));
+  });
+
+  it('S7: target edited → next push re-uploads; retarget to equal bytes → no upload', async () => {
+    await linkedStartercode();
+    const pushed = { [key('startercode')]: await localHash('startercode') };
+    await fs.writeFile(path.join(root, 'shared', 'data.csv'), 'x,y,z');
+    const edited = await push(makeConfig(history(pushed), { dirs: ['startercode'] }));
+    expect(edited.result.success).toBe(true);
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].files['data.csv'].toString()).toBe('x,y,z');
+    const afterEdit = edited.result.contentState[key('startercode')];
+    expect(afterEdit).toBe(await localHash('startercode'));
+
+    uploads = [];
+    await writeFiles('other', { 'copy.csv': 'x,y,z' });
+    await fs.rm(path.join(root, 'lab1/part1/startercode/data.csv'));
+    await link('../../../other/copy.csv', 'lab1/part1/startercode/data.csv');
+    const retargeted = await push(makeConfig(history({ [key('startercode')]: afterEdit }), { dirs: ['startercode'] }));
+    expect(uploads).toEqual([]);
+    expect(retargeted.result.success).toBe(true);
+  });
+
+  it('upload map is the walked map: the bytes sent hash to the plan, including a followed link', async () => {
+    await linkedStartercode();
+    const run = await push(makeConfig(bothChanged()));
+    const planned = run.plan.intent.assignments[0].parts[0].contentHashes;
+    const sc = uploads.find((u) => u.dir === 'startercode');
+    expect(Object.keys(sc?.files ?? {}).sort()).toEqual(['a.py', 'data.csv']);
+    expect(sc?.files['data.csv'].toString()).toBe('x,y');
+    expect(hashFileMap(sc?.files ?? {})).toBe(planned.startercode);
+    expect(run.result.contentState[key('startercode')]).toBe(planned.startercode);
+    expect(run.result.contentSource[key('startercode')]).toBe('push');
+  });
+
+  it('an empty or missing synced directory is never uploaded (no reset:1 of nothing)', async () => {
+    // startercode exists but is empty; scripts does not exist at all.
+    await fs.mkdir(path.join(root, 'lab1/part1/startercode'), { recursive: true });
+    const run = await push(makeConfig(bothChanged()));
+    expect(uploads).toEqual([]);
+    expect(m.uploadContent).not.toHaveBeenCalled();
+    expect(blockedData(run.events)).toEqual([]);
+
+    // Everything deleted during the prompt: refused as changed, still no upload.
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
+    const emptied = await push(makeConfig(bothChanged(), { dirs: ['startercode'] }), {
+      duringPrompt: async () => { await fs.rm(path.join(root, 'lab1/part1/startercode'), { recursive: true }); },
+    });
+    expect(m.uploadContent).not.toHaveBeenCalled();
+    expect(blockedData(emptied.events)).toEqual([
+      { part_id: 'p1', directory: 'startercode', reason: 'changed-since-plan', detail: 'content-changed' },
+    ]);
+  });
+
+  it('--sync-deletes: a followed link is uploaded, so planning never approves deleting it', async () => {
+    await linkedStartercode();
+    vi.mocked(listFiles).mockResolvedValueOnce([
+      { path: 'a.py', size: 1 }, { path: 'data.csv', size: 3 }, { path: 'stale.txt', size: 1 },
+    ] as never);
+    const config = makeConfig(history({ [key('startercode')]: OTHER_HASH }), { dirs: ['startercode'] });
+    const { plan: p } = await planOnly(config, { syncDeletes: true });
+    expect(p.intent.assignments[0].parts[0].deletePaths).toEqual(['startercode/stale.txt']);
+  });
+
+  it('S19b: a synced directory relinked out of the workspace during the prompt → symlink outside, not uploaded', async () => {
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1', 'scripts/run.sh': 'echo' });
+    const run = await push(makeConfig(bothChanged()), {
+      duringPrompt: async () => {
+        await fs.rm(path.join(root, 'lab1/part1/startercode'), { recursive: true });
+        await link(outside, 'lab1/part1/startercode');
+      },
+    });
+    expect(uploadedDirs()).toEqual(['p1/scripts']);
+    expect(blockedData(run.events)).toEqual([
+      { part_id: 'p1', directory: 'startercode', reason: 'symlink', detail: 'outside: .' },
+    ]);
+    // Refused before anything was sent: not marked push-incomplete.
+    expect(run.result.contentState[key('startercode')]).toBe(OTHER_HASH);
+  });
 });

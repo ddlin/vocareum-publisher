@@ -50,6 +50,9 @@ vi.mock('../../src/utils/files', async () => ({
 vi.mock('../../src/utils/upload-tree', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../src/utils/upload-tree')>(),
   hashUploadTree: async (...args: unknown[]) => ({ hash: await mockCalculateDirectoryHash(...args) as string, followed: [] }),
+  // The plan's delete set is computed against the walked local tree (#34).
+  readUploadTree: async (dir: string, excludes: string[]) =>
+    ({ files: (await mockReadDirectory(dir, excludes)) ?? {}, followed: [] }),
 }));
 
 // ── hidden-files guard read ───────────────────────────────────────────────────
