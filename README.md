@@ -1226,10 +1226,14 @@ What to do with a refused directory:
   `vocgit pull --content --assignment <name>` and review what it changes
   (interactive, or `--batch` in CI as before). The pull records Vocareum's copy.
   If that read came wholly from the zip (no file fetched one by one), no
-  `exclude_patterns` are set, and the pull changed the directory's stored hash,
-  the directory is trusted afterwards; otherwise the next push checks it again.
-  A pull that finds nothing to change records nothing, so a directory refused
-  only by a limit of the check (below) stays refused: use the last step. If you changed
+  `exclude_patterns` are set, and the pull either changed the directory's
+  stored hash or found the directory equal to Vocareum's copy with nothing
+  skipped, the directory is trusted afterwards; otherwise the next push checks
+  it again. When the hash did not change, the pull still records the source:
+  it reports `applied`, rewrites `vocareum.yaml` and counts the directory under
+  `Hashes refreshed:`. That also clears a refusal caused only by a limit of the
+  check (below). A pull whose read was not wholly from the zip records nothing
+  for an unchanged directory, so such a refusal stays: use the last step. If you changed
   files on both sides, copy your local changes aside, pull, put them back, then
   push.
 - **A directory Vocareum does not have** (typically `docs`, `data` or `private`

@@ -2766,7 +2766,14 @@ export async function applyPull(
       importedContentState[entry.stateKey] = current;
       sourceWrites.set(entry.stateKey, sourceWriteFor(entry.read, current));
       result.hashesRefreshed++;
-      events.emit({ level: 'info', message: `Refreshed the stored hash of ${entry.stateKey}/ (no files changed)` });
+      // A current hash refreshed only to restore a dropped or missing source.
+      const sourceOnly = config.publish_history?.[0]?.content_state?.[entry.stateKey] === current;
+      events.emit({
+        level: 'info',
+        message: sourceOnly
+          ? `Restored the stored source of ${entry.stateKey}/: Vocareum's copy matches its stored hash (no files changed)`
+          : `Refreshed the stored hash of ${entry.stateKey}/ (no files changed)`,
+      });
     } else {
       events.emit({ level: 'info', message: `${entry.stateKey}/ changed during the pull; its stored hash was not refreshed` });
     }

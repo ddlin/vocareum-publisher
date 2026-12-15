@@ -1343,6 +1343,7 @@ describe('pull trust round trip (S11)', () => {
     expect(reverted.result.hashesRefreshed).toBe(1);
     expect(reverted.entry?.content_state[key('startercode')]).toBe(pushedHash);
     expect(reverted.entry?.content_source?.[key('startercode')]).toBe('elite');
+    expect(reverted.infos).toContainEqual(expect.stringContaining('Restored the stored source'));
 
     await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
     verify.mockClear();
@@ -1350,6 +1351,24 @@ describe('pull trust round trip (S11)', () => {
     expect(verify).not.toHaveBeenCalled();
     expect(part.blockedDirectories).toBeUndefined();
     expect(part.changedDirectories).toContain('startercode');
+  });
+
+  it('round 3b: a history with no content_source at all gets the source once from a clean equal pull, then pulls are no-ops', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1' });
+    const hash = await localHash('startercode');
+    const legacy = history({ [key('startercode')]: hash }, 'none');
+    expect(legacy.content_source).toBeUndefined();
+
+    const first = await pull(makeConfig(legacy, { dirs }), { 'startercode/a.py': '1' });
+    expect(first.result.hashesRefreshed).toBe(1);
+    expect(first.entry?.content_state[key('startercode')]).toBe(hash);
+    expect(first.entry?.content_source?.[key('startercode')]).toBe('elite');
+    expect(first.infos).toContainEqual(expect.stringContaining('Restored the stored source'));
+
+    const second = await pull(makeConfig(first.entry, { dirs }), { 'startercode/a.py': '1' });
+    expect(second.result.hashesRefreshed ?? 0).toBe(0);
+    expect(second.entry).toBeUndefined();
   });
 
   it('round 3: a skip in the same directory prevents restoring the source when the hash is current', async () => {
@@ -1364,7 +1383,7 @@ describe('pull trust round trip (S11)', () => {
     // Vocareum reverted, but local files under its managed link were not compared.
     const reverted = await pull(makeConfig(first.entry, { dirs }), { 'lib/a.py': '1', 'lib/data.csv': 'x,y' }, ['lib/publicdata']);
     expect(reverted.result.hashesRefreshed ?? 0).toBe(0);
-    if (reverted.entry !== undefined) { expect(reverted.entry.content_source?.[key('lib')]).toBeUndefined(); }
+    expect(reverted.entry?.content_source?.[key('lib')]).toBeUndefined();
   });
 
   it('round 3: a link retargeted between listing and read is not compared, nothing is read, trust drops', async () => {
