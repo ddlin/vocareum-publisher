@@ -37,8 +37,16 @@ export interface FollowedLink { path: string; target: string }
 export interface SymlinkRefusal { case: SymlinkRefusalCase; path: string }
 /** One upload key (`/`-separated) and the real path its bytes come from. */
 export interface UploadTreeEntry { key: string; absPath: string }
+/** A folder the walk could not read (only with `tolerateUnreadable`): `key` is `.` for the root. */
+export interface UnreadableFolder { key: string; viaLink: boolean }
 /** A walk's result. With a refusal, the entries are partial and must not be used. */
-export interface UploadTreeListing { entries: UploadTreeEntry[]; followed: FollowedLink[]; refusal?: SymlinkRefusal }
+export interface UploadTreeListing {
+  entries: UploadTreeEntry[];
+  followed: FollowedLink[];
+  refusal?: SymlinkRefusal;
+  /** Folders skipped as unreadable; present only when the walk was asked to tolerate them. */
+  unreadable?: UnreadableFolder[];
+}
 
 /** Spec R3: more than 20,000 files (or directories) or 2 GiB through links refuses the directory. */
 export const DEFAULT_FOLLOW_LIMITS: { maxFiles: number; maxBytes: number } = { maxFiles: 20_000, maxBytes: 2 ** 31 };
@@ -152,6 +160,9 @@ export async function listUploadTree(
   dirAbs: string,
   excludePatterns: string[],
   opts: FollowOptions,
+  /** Pull's read-only compare only: record an unreadable folder and go on,
+   *  saying whether a link brought it in. Push never passes this. */
+  walkOptions: { tolerateUnreadable?: boolean } = {},
 ): Promise<UploadTreeListing> {
   const env = await makeEnv(opts);
   const shouldExclude = compileExcludeMatchers(excludePatterns);
@@ -173,8 +184,16 @@ export async function listUploadTree(
   const onChain = (targetReal: string): boolean => [...chain].some((entered) => isInside(targetReal, entered));
 
   /** `outermostLink` names the link a contribution came through; undefined outside links. */
+  const unreadable: UnreadableFolder[] = [];
   async function walk(dirReal: string, prefix: string, outermostLink: string | undefined): Promise<void> {
-    const dirents: Dirent[] = await fs.readdir(dirReal, { withFileTypes: true });
+    let dirents: Dirent[];
+    try {
+      dirents = await fs.readdir(dirReal, { withFileTypes: true });
+    } catch (error) {
+      if (walkOptions.tolerateUnreadable !== true) { throw error; }
+      unreadable.push({ key: prefix === '' ? '.' : prefix, viaLink: outermostLink !== undefined });
+      return;
+    }
     for (const dirent of dirents) {
       const key = prefix === '' ? dirent.name : `${prefix}/${dirent.name}`;
       if (shouldExclude(key)) { continue; }
@@ -236,7 +255,7 @@ export async function listUploadTree(
 
   try {
     const rootReal = await resolveRoot(dirAbs, env, followed);
-    if (rootReal === undefined) { return { entries, followed }; }
+    if (rootReal === undefined) { return withUnreadable({ entries, followed }); }
     chain.add(rootReal);
     // A synced directory that is itself a link, or sits under a linked part
     // or assignment path, brings its whole contents in through that link:
@@ -246,10 +265,14 @@ export async function listUploadTree(
     const rootIsLinked = followed.some((link) => link.path === '.');
     await walk(rootReal, '', rootIsLinked ? '.' : undefined);
   } catch (error) {
-    if (error instanceof SymlinkRefusedError) { return { entries, followed, refusal: error.refusal }; }
+    if (error instanceof SymlinkRefusedError) { return withUnreadable({ entries, followed, refusal: error.refusal }); }
     throw error;
   }
-  return { entries, followed };
+  return withUnreadable({ entries, followed });
+
+  function withUnreadable(listing: UploadTreeListing): UploadTreeListing {
+    return walkOptions.tolerateUnreadable === true ? { ...listing, unreadable } : listing;
+  }
 }
 
 /**

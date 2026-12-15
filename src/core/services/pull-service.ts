@@ -1734,29 +1734,55 @@ export async function detectContentDrift(
         // D8: what a path leaving the part brings in, listed read-only by the
         // push walker (R1, dot entries, budget) once per synced directory,
         // before any of its bytes are read: only admitted keys are compared.
-        // Undefined: refused, or unreadable (reported once, trust dropped).
+        // Undefined: refused, or not listable (reported once, trust dropped).
         const escapeListings = new Map<DirectoryType, Map<string, UploadTreeEntry> | undefined>();
+        // Directory-relative folders under a link that could not be read:
+        // nothing under them was compared.
+        const unreadableViaLink = new Map<DirectoryType, string[]>();
+        const reportUnreadable = (dir: DirectoryType, shown: string, why: string): void => {
+          warnFn(`Could not read local "${shown}"${why} in content drift check for "${assignment.name}"; it was not compared`);
+          skipped?.push({ assignmentName: assignment.name, reason: `could not read local ${shown}${why}; it was not compared` });
+          omittedDirs.add(dir);
+          unsyncedSkips.push({ path: shown, reason: 'unreadable', remote: false });
+          // Vocareum's copy of what the link brings in may hold an edit or a
+          // deletion no local hash describes (D8).
+          dropTrust(dir);
+        };
         const escapeListing = async (dir: DirectoryType): Promise<Map<string, UploadTreeEntry> | undefined> => {
           if (escapeListings.has(dir)) { return escapeListings.get(dir); }
           let admitted: Map<string, UploadTreeEntry> | undefined;
           try {
-            const listing = await listUploadTree(path.join(localBaseAbs, dir), hashingExcludes, follow);
+            const listing = await listUploadTree(
+              path.join(localBaseAbs, dir), hashingExcludes, follow, { tolerateUnreadable: true },
+            );
             if (listing.refusal === undefined) { admitted = new Map(listing.entries.map((e) => [e.key, e])); }
+            // A folder no link brings in is the local walk's to report (it
+            // marks the directory unproven). Only one reached through a link
+            // is reported here.
+            const viaLink = (listing.unreadable ?? []).filter((u) => u.viaLink).map((u) => u.key);
+            unreadableViaLink.set(dir, viaLink);
+            for (const folder of viaLink) {
+              reportUnreadable(dir, folder === '.' ? dir : `${dir}/${folder}`, ', reached through a symlink,');
+            }
           } catch {
-            // Reported like an unreadable local directory: not compared, so
-            // the check is incomplete, and trust in Vocareum's copy goes.
-            warnFn(`Could not read local "${dir}" through a symlink in content drift check for "${assignment.name}"; it was not compared`);
-            skipped?.push({ assignmentName: assignment.name, reason: `could not read local ${dir} through a symlink; it was not compared` });
-            omittedDirs.add(dir);
-            unsyncedSkips.push({ path: dir, reason: 'unreadable', remote: false });
-            dropTrust(dir);
+            // Any other failure (a stat on a linked file): the paths leaving
+            // the part could not be listed, so none of them was compared.
+            reportUnreadable(dir, dir, ' to compare its paths that leave the part through a symlink');
           }
           escapeListings.set(dir, admitted);
           return admitted;
         };
-        /** Whether an admitted entry's bytes equal Vocareum's. Read-only; any doubt is false. */
-        const admittedEqualsRemote = async (entry: UploadTreeEntry, remote: Buffer | string): Promise<boolean> => {
+        /**
+         * Whether an admitted entry's bytes equal Vocareum's. Read-only; any
+         * doubt is false. The lexical path must still resolve where the walk
+         * judged it: a link retargeted between the listing and this read is
+         * not compared, and nothing is read.
+         */
+        const admittedEqualsRemote = async (
+          lexicalAbs: string, entry: UploadTreeEntry, remote: Buffer | string,
+        ): Promise<boolean> => {
           try {
+            if (await fsPromises.realpath(lexicalAbs) !== entry.absPath) { return false; }
             const local = await fsPromises.readFile(entry.absPath);
             return local.equals(Buffer.isBuffer(remote) ? remote : Buffer.from(remote));
           } catch {
@@ -1775,7 +1801,7 @@ export async function detectContentDrift(
               // bytes count as compared; it is never written.
               const escDir = remotePath.split('/')[0] as DirectoryType;
               const entry = (await escapeListing(escDir))?.get(remotePath.slice(escDir.length + 1));
-              if (entry !== undefined && await admittedEqualsRemote(entry, remoteContent)) {
+              if (entry !== undefined && await admittedEqualsRemote(localPath, entry, remoteContent)) {
                 equalEscapingLinks.add(remotePath);
                 continue;
               }
@@ -1864,6 +1890,11 @@ export async function detectContentDrift(
           if (admitted === undefined) { return false; }
           const prefix = partKey === dir ? '' : partKey.slice(dir.length + 1);
           const under = (k: string): boolean => prefix === '' || k === prefix || k.startsWith(`${prefix}/`);
+          // An unreadable folder in what this path brings in (or above it):
+          // its files were not compared.
+          const blind = (unreadableViaLink.get(dir) ?? []).some((f) =>
+            f === '.' || under(f) || prefix === f || prefix.startsWith(`${f}/`));
+          if (blind) { return false; }
           let equal = true;
           for (const key of admitted.keys()) {
             if (!under(key)) { continue; }
@@ -1989,9 +2020,15 @@ export async function detectContentDrift(
             const before = checkedHashes.get(dir);
             const stateKey = path.join(localBasePath, dir);
             // Already current: nothing to refresh, so no second full read.
+            // Unless its source is missing (a trust drop removed it) and this
+            // read would give one: the check just proved Vocareum matches the
+            // stored hash, so the source comes back (round 3). A read that
+            // gives no source leaves a no-op pull a no-op.
             // Missing, incomplete-pull and push-incomplete values all differ
             // from a real hash: the check just proved what they say is unknown.
-            if (before === undefined || contentState[stateKey] === before || drifted.has(dir) ||
+            const current = before !== undefined && contentState[stateKey] === before &&
+              (Object.hasOwn(contentSource, stateKey) || sourceWriteFor(reads.get(dir), before) === null);
+            if (before === undefined || current || drifted.has(dir) ||
                 omittedDirs.has(dir) || unproven.has(dir) || shadowedDirs.has(dir)) {
               continue;
             }

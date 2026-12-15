@@ -1008,6 +1008,7 @@ describe('pull trust round trip (S11)', () => {
     prompted: ReturnType<typeof vi.fn>;
     drift: Awaited<ReturnType<typeof detectContentDrift>>;
     infos: string[];
+    messages: string[];
   }> {
     m.downloadContent.mockImplementationOnce(async (...args: unknown[]) => {
       const opts = args[7] as { managedLinks?: string[] } | undefined;
@@ -1015,11 +1016,12 @@ describe('pull trust round trip (S11)', () => {
       return Object.fromEntries(Object.entries(remote).map(([k, v]) => [k, Buffer.from(v)]));
     });
     const warnings: Array<Record<string, unknown>> = [];
+    const messages: string[] = [];
     const refreshes: HashRefresh[] = [];
     const configPath = path.join(root, 'vocareum.yaml');
     const drift = await detectContentDrift(
       config, client, new Set<string>(), root,
-      (_m, d) => { if (d !== undefined) { warnings.push(d as Record<string, unknown>); } },
+      (msg, d) => { messages.push(msg); if (d !== undefined) { warnings.push(d as Record<string, unknown>); } },
       undefined, undefined, ZIP, undefined, refreshes, resolver, configPath,
     );
     const update = vi.fn().mockResolvedValue(undefined);
@@ -1039,7 +1041,7 @@ describe('pull trust round trip (S11)', () => {
     const result = await applyPull({ applyConfigUpdate: update } as unknown as LockedSession, ctx,
       { nonInteractive: true, verbose: false, skipContent: false }, inspection, r);
     const entry = (update.mock.calls[0]?.[0] as { publish_history?: PublishHistory[] } | undefined)?.publish_history?.[0];
-    return { warnings, entry, result, prompted, drift, infos };
+    return { warnings, entry, result, prompted, drift, infos, messages };
   }
 
   it('S11: Vocareum edited the linked copy, nothing else drifted → warning, exit 0, content_source dropped, no failed history entry', async () => {
@@ -1296,8 +1298,108 @@ describe('pull trust round trip (S11)', () => {
       expect(first.drift).toHaveLength(1);
       expect(first.drift[0].partsDrift[0].unsyncedSkips).toContainEqual(expect.objectContaining({ reason: 'unreadable' }));
       expect(first.entry?.content_source?.[key('startercode')]).toBeUndefined();
+      // Reported once, as reached through a symlink, naming the folder.
+      const unreadable = first.messages.filter((msg) => msg.includes('Could not read'));
+      expect(unreadable).toHaveLength(1);
+      expect(unreadable[0]).toContain('startercode/data/sub');
+      expect(unreadable[0]).toContain('reached through a symlink');
+      expect(first.drift[0].partsDrift[0].unsyncedSkips?.filter((u) => u.reason === 'unreadable')).toHaveLength(1);
     } finally {
       await fs.chmod(locked, 0o755);
+    }
+  });
+
+  it.skipIf(process.getuid?.() === 0)('round 3: an unreadable folder inside the part is reported once by the walk, not blamed on a symlink; trust kept', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    const pushed = await dirLinkLeavingPart();
+    const locked = path.join(root, 'lab1/part1/startercode/locked');
+    await writeFiles('lab1/part1', { 'startercode/locked/x.txt': 'x' });
+    pushed.content_state[key('startercode')] = await localHash('startercode');
+    await fs.chmod(locked, 0o000);
+    try {
+      const first = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1', 'startercode/data/a.csv': 'x,y' });
+      const unreadable = first.messages.filter((msg) => msg.includes('Could not read'));
+      expect(unreadable).toHaveLength(1);
+      expect(unreadable[0]).not.toContain('symlink');
+      expect(first.result.sourcesDropped ?? 0).toBe(0);
+      expect(first.drift.flatMap((d) => d.partsDrift.flatMap((pd) => pd.trustDrops ?? []))).toEqual([]);
+      expect(first.warnings.filter((w) => w.code === 'symlink_skipped')).toEqual([]);
+    } finally {
+      await fs.chmod(locked, 0o755);
+    }
+  });
+
+  it('round 3: D6 drop, then Vocareum reverted to match local → pull restores the source; next push with a local edit uploads without verifying', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    await writeFiles('lab1/part1', { 'startercode/a.py': '1', 'shared/data.csv': 'x,y' });
+    await link('../shared/data.csv', 'lab1/part1/startercode/data.csv');
+    const pushedHash = await localHash('startercode');
+    const first = await pull(makeConfig(history({ [key('startercode')]: pushedHash }), { dirs }),
+      { 'startercode/a.py': '1', 'startercode/data.csv': 'x,z' });
+    expect(first.entry?.content_source?.[key('startercode')]).toBeUndefined();
+
+    const reverted = await pull(makeConfig(first.entry, { dirs }), { 'startercode/a.py': '1', 'startercode/data.csv': 'x,y' });
+    expect(reverted.warnings).toEqual([]);
+    expect(reverted.result.hashesRefreshed).toBe(1);
+    expect(reverted.entry?.content_state[key('startercode')]).toBe(pushedHash);
+    expect(reverted.entry?.content_source?.[key('startercode')]).toBe('elite');
+
+    await writeFiles('lab1/part1', { 'startercode/a.py': '2' });
+    verify.mockClear();
+    const [part] = await run(makeConfig(reverted.entry, { dirs }));
+    expect(verify).not.toHaveBeenCalled();
+    expect(part.blockedDirectories).toBeUndefined();
+    expect(part.changedDirectories).toContain('startercode');
+  });
+
+  it('round 3: a skip in the same directory prevents restoring the source when the hash is current', async () => {
+    const dirs: DirectoryType[] = ['lib'];
+    await writeFiles('lab1/part1', { 'lib/a.py': '1', 'lib/publicdata/p.txt': 'p', 'shared/data.csv': 'x,y' });
+    await link('../shared/data.csv', 'lab1/part1/lib/data.csv');
+    const pushedHash = await localHash('lib');
+    const first = await pull(makeConfig(history({ [key('lib')]: pushedHash }), { dirs }),
+      { 'lib/a.py': '1', 'lib/data.csv': 'x,z' }, ['lib/publicdata']);
+    expect(first.entry?.content_source?.[key('lib')]).toBeUndefined();
+
+    // Vocareum reverted, but local files under its managed link were not compared.
+    const reverted = await pull(makeConfig(first.entry, { dirs }), { 'lib/a.py': '1', 'lib/data.csv': 'x,y' }, ['lib/publicdata']);
+    expect(reverted.result.hashesRefreshed ?? 0).toBe(0);
+    if (reverted.entry !== undefined) { expect(reverted.entry.content_source?.[key('lib')]).toBeUndefined(); }
+  });
+
+  it('round 3: a link retargeted between listing and read is not compared, nothing is read, trust drops', async () => {
+    const dirs: DirectoryType[] = ['startercode'];
+    const pushed = await dirLinkLeavingPart();
+    await writeFiles('shared/other', { 'a.csv': 'x,y' });
+    const lexical = path.join(root, 'lab1/part1/startercode/data/a.csv');
+    const realRealpath = fs.realpath.bind(fs);
+    let lexicalCalls = 0;
+    let swapped = false;
+    const realpath = vi.spyOn(fs, 'realpath').mockImplementation((async (p: string, ...rest: unknown[]) => {
+      // The first resolution of the lexical path is the confinement check,
+      // before the listing; the second is the compare's re-check, after it.
+      if (String(p) === lexical && ++lexicalCalls === 2) {
+        // The swap lands after the walk listed the file and before the read.
+        swapped = true;
+        await fs.unlink(path.join(root, 'lab1/part1/startercode/data'));
+        await fs.symlink('../../../shared/other', path.join(root, 'lab1/part1/startercode/data'));
+      }
+      return (realRealpath as (p: string, ...r: unknown[]) => Promise<string>)(p, ...rest);
+    }) as typeof fs.realpath);
+    const readFile = vi.spyOn(fs, 'readFile');
+    try {
+      const first = await pull(makeConfig(pushed, { dirs }), { 'startercode/a.py': '1', 'startercode/data/a.csv': 'x,y' });
+      expect(swapped).toBe(true);
+      const reads = readFile.mock.calls.map(([f]) => String(f));
+      expect(reads).not.toContain(path.join(root, 'shared/data/a.csv'));
+      expect(reads).not.toContain(path.join(root, 'shared/other/a.csv'));
+      expect(first.warnings).toContainEqual(expect.objectContaining({
+        code: 'symlink_skipped', data: expect.objectContaining({ path: 'startercode/data/a.csv', reason: 'escapes_part' }),
+      }));
+      expect(first.entry?.content_source?.[key('startercode')]).toBeUndefined();
+    } finally {
+      realpath.mockRestore();
+      readFile.mockRestore();
     }
   });
 

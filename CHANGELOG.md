@@ -70,6 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of overwriting the edit or restoring the deleted file. Pull lists what the
   link brings in by push's rules before reading any of it. Files under a
   Vocareum-managed link (`lib/publicdata`) are not compared and keep trust.
+  A pull that compares a whole directory as equal to Vocareum restores a
+  dropped `content_source` even when the stored hash is already current (for
+  example after Vocareum's copy is reverted).
 - Help text for `pull --non-interactive` no longer says it makes no changes: it
   can still refresh stored hashes and drop content trust in `vocareum.yaml`.
 
