@@ -16,7 +16,7 @@ describe('hashFileMap', () => {
     await fs.writeFile(path.join(dir, 'sub', 'b.bin'), Buffer.from([0, 255, 1, 128]));
     await fs.writeFile(path.join(dir, 'sub', 'deeper', 'c.txt'), 'one\r\ntwo\r\n');
     await fs.writeFile(path.join(dir, 'é-ñame.txt'), 'unicode');
-    const expected = await calculateDirectoryHash(dir);
+    const expected = await calculateDirectoryHash(dir, [], { workspaceRoot: dir });
     const map = await readDirectory(dir);
     expect(hashFileMap(map)).toBe(expected);
     const slashKeys = Object.fromEntries(Object.entries(map).map(([k, v]) => [k.split(path.sep).join('/'), v]));

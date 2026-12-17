@@ -46,6 +46,19 @@ vi.mock('../../src/utils/files', async () => ({
   compileExcludedSubtreeMatcher: (await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')).compileExcludedSubtreeMatcher,
 }));
 
+// Planning hashes through the walker; route it to the same controllable mock.
+vi.mock('../../src/utils/upload-tree', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../src/utils/upload-tree')>(),
+  hashUploadTree: async (...args: unknown[]) => ({ hash: await mockCalculateDirectoryHash(...args) as string, followed: [] }),
+  // The plan's delete set is computed against the walked local tree (#34).
+  readUploadTree: async (dir: string, excludes: string[]) =>
+    ({ files: (await mockReadDirectory(dir, excludes)) ?? {}, followed: [] }),
+  listUploadTree: async (dir: string, excludes: string[]) => ({
+    entries: Object.keys((await mockReadDirectory(dir, excludes)) ?? {}).map((key) => ({ key, absPath: `${dir}/${key}` })),
+    followed: [],
+  }),
+}));
+
 // ── hidden-files guard read ───────────────────────────────────────────────────
 // Push planning reads each planned directory for dot paths (spec U1). These
 // tests are about the fingerprint and the delete set, so Vocareum's copy reads
@@ -492,13 +505,10 @@ describe('push-fingerprint: planPush fails closed when preconditions cannot be c
     ).rejects.toThrow(/Cannot compute push preconditions.*config/);
   });
 
-  it('throws when a directory hash fails for a create action (no reconciler hash available)', async () => {
-    // For a CREATE action, the reconciler does not compute dirHashes — planPush
-    // must compute the hash itself and must throw if it fails (fail-closed).
-    // Simulate by making calculateDirectoryHash throw on ALL calls so both
-    // the reconciler's detectChangedDirectories (create path) and planPush fail.
-    // The reconciler's create path doesn't call detectChangedDirectories, so
-    // the throw only fires in planPush's fallback hash call.
+  it('throws when a directory hash fails for a create action', async () => {
+    // For a CREATE action the reconciler hashes each directory before the plan
+    // is shown (#34, spec S14), and planning must throw if that fails
+    // (fail-closed). Simulate by making every hash throw.
     mockCalculateDirectoryHash.mockRejectedValue(new Error('EACCES: permission denied'));
 
     const createCourseResponse = { courses: [{ id: COURSE_ID, name: 'FP Course', org_id: 'org-fp-1' }] };

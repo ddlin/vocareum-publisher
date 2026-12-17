@@ -275,7 +275,7 @@ const pullCmd = program
   .description('Sync assignments from Vocareum: import orphans, detect drift, handle stale entries')
   .option('--config <path>', 'Path to vocareum.yaml', 'vocareum.yaml')
   .option('--root <path>', 'Workspace root that assignment paths resolve against (required when --config is not directly inside the current directory)')
-  .option('--non-interactive', 'Skip all prompts (no changes made)')
+  .option('--non-interactive', 'Skip all prompts (no import or drift is applied; may still update vocareum.yaml)')
   .option('--batch', 'Apply sensible defaults without prompting (import orphans, pull drift, skip stale)')
   .option('--json', 'Emit a machine-readable report on stdout (implies --non-interactive)')
   .option('--skip-content', 'Reuse existing local content for orphan imports instead of re-downloading (recovers from failed pulls)')
@@ -315,7 +315,9 @@ Description:
     --batch           Import orphans, pull settings drift, skip stale. No
                       prompts. Add --content to also pull content drift.
                       Ideal for bulk onboarding or CI sync.
-    --non-interactive  Report issues only, make no changes.
+    --non-interactive  Report issues only; apply no imports or drift
+                      (may still refresh hashes or drop content trust
+                      in vocareum.yaml).
 
   API host:
     Token auth uses vocareum.api_base_url from vocareum.yaml (written by

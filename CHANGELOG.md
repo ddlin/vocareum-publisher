@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Diagnostic `symlink_followed` (warn): push will upload a copy of what a link
+  points to (also reported by `status --json`, worded as what a push of the
+  directory would do). Data: `assignment`, `part`
+  (the part path), `directory`, `path`, `target`.
+- `directory_blocked` reason `symlink` (with `detail`); `part_id` may be `null`
+  for a part not yet created.
+- `schema_version` is `"1.3"` (was `"1.2"`).
+- `pull --json` `applied.directoriesNotSynced`, and a `Not synced:` summary
+  line: directories pull wrote into but left unsynced because of a skipped
+  path. `applied.filesNotWritten` now also counts Vocareum files skipped for a
+  symlink in such a directory.
+
+### Changed
+- **Push follows symlinks** (#34). A link inside a pushed directory used to be
+  left out of the upload, the hash and the plan. Push now uploads a copy of what
+  the link points to (a file, or a directory's files), never the link, so the
+  link is lost on Vocareum. Links may point anywhere inside the workspace; see
+  "Push and symlinks" in the README. A directory with a link in it gets a new
+  hash, so its next push re-uploads it once (and, when its stored hash is not
+  trusted, first verifies Vocareum's copy, which can refuse it as
+  `layout-unverified`).
+- **Dot-named files are never uploaded through a link**, including from a
+  synced directory that is itself a link or sits under a linked part or
+  assignment path. Such a directory used to upload its target's dot files
+  (`.env`, `.git/`) as its own; a dot-named entry now refuses it (`dot-key`)
+  until an `exclude_patterns` entry names it, and the link budget
+  (`too-large`) applies to it.
+- **Push refuses a directory when a link cannot be followed safely**:
+  `directory_blocked`, reason `symlink`, with the case and link path in `detail`
+  (outside the workspace, dot-named target, the config file through a link or
+  inside the synced directory, a dot-named path brought in through a link,
+  broken, loop, not a file or directory, a synced directory linked to a file,
+  or more than 20,000 files, 20,000 directories or 2 GiB through links).
+  Nothing in that directory is uploaded. `status --json` reports the same
+  refusals and marks the directory `error`.
+- **Files changed after the plan was shown are refused.** Push walks each
+  directory again before uploading; if the files, or the bytes a link points to,
+  changed since the plan, that directory is refused (`directory_blocked` reason
+  `changed-since-plan`, `detail: "content-changed"`; "Run vocgit push again")
+  instead of uploading content nobody confirmed.
+- **Pull's rule for a lone skipped link changed** (#30). A local file link at
+  a Vocareum file's path is now read through: equal bytes count as compared (no
+  warning, hash refreshed, never written through). Different bytes, or a link
+  pull cannot follow, is still skipped, and now also drops the directory's
+  `content_source` even when nothing else changed (exit 0, warning), so the
+  next push that uploads the directory verifies Vocareum's copy first (a push
+  with no local change uploads nothing and checks nothing). A pull that only
+  drops sources rewrites `vocareum.yaml` and reports `applied` ("Sources
+  dropped: N"). `pull --json` lists such a part in `inspection.contentDrift`
+  with empty `fileDiffs`.
+- **Pull compares files under a link that leaves the part.** A path that
+  leaves the part through a directory link (or a synced directory that is such
+  a link) is now read read-only, by push's link rules, and never written or
+  deleted. Equal bytes count as compared (no warning, the stored hash can be
+  refreshed, so trust comes back once the shared files match Vocareum).
+  Different bytes, a path that cannot be followed, or a local file under such
+  a link (or a file link leaving the part) that Vocareum no longer has, is
+  skipped (`escapes_part`) and drops the directory's `content_source`, so the
+  next push that uploads the directory verifies Vocareum's copy first instead
+  of overwriting the edit or restoring the deleted file. Pull lists what the
+  link brings in by push's rules before reading any of it. Files under a
+  Vocareum-managed link (`lib/publicdata`) are not compared and keep trust.
+  A pull that compares a whole directory as equal to Vocareum, from a clean
+  unfiltered zip read, records its `content_source` even when the stored hash
+  is already current: it restores a dropped source (for example after
+  Vocareum's copy is reverted), and records one once for a directory that
+  never had one (histories from before 1.7.0). That pull reports `applied` and
+  counts the directory under "Hashes refreshed".
+- Help text for `pull --non-interactive` no longer says it makes no changes: it
+  can still refresh stored hashes and drop content trust in `vocareum.yaml`.
+
 ### Fixed
 - **Pull no longer records a directory as synced after skipping a path in it**
   (#30). A directory where the content check skipped a path (`symlink_skipped`
@@ -23,12 +95,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when pull checks for changes, instead of failing when pull writes the file.
   The outside-the-part check now answers "not confined" when a link cannot be
   resolved at all.
-
-### Added
-- `pull --json` `applied.directoriesNotSynced`, and a `Not synced:` summary
-  line: directories pull wrote into but left unsynced because of a skipped
-  path. `applied.filesNotWritten` now also counts Vocareum files skipped for a
-  symlink in such a directory.
 
 ## [1.8.0] — 2026-12-10
 

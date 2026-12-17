@@ -282,7 +282,7 @@ class World {
   }
 
   async hash(dir: string): Promise<string> {
-    return calculateDirectoryHash(this.abs(dir), EXCLUDE);
+    return calculateDirectoryHash(this.abs(dir), EXCLUDE, { workspaceRoot: this.root });
   }
 
   async cleanup(): Promise<void> {

@@ -8,6 +8,7 @@ import type { Assignment, Part, DirectoryType, Config } from './config';
 import type { RubricSyncPlan, RemoteRubric } from './api';
 import type { DirectoryBlockedReason } from '../core/diagnostics';
 import type { ContentSource, LayoutSource } from '../core/provenance';
+import type { FollowedLink, FollowOptions } from '../utils/upload-tree';
 
 /**
  * A directory push refuses to upload, and why. `dir` is the path within the
@@ -18,7 +19,9 @@ export interface BlockedDirectory {
   reason: DirectoryBlockedReason;
   /** `layout-unverified` only: which check refused it (picks the message). */
   check?: 'mismatch' | 'zip' | 'layout-unknown';
-  /** `layout-unverified` and `hidden-check-incomplete`: the sanitized reason shown in the message. */
+  /** `layout-unverified` and `hidden-check-incomplete`: the sanitized reason
+   *  shown in the message. `symlink`: `"<case>: <link path>"`, the refusal case
+   *  (`outside`, `dot-key`, ...) and the link's path within the directory. */
   detail?: string;
   /** `hidden-files` only: the first 20 remote dot paths an upload would destroy, collapsed to their first dot segment. */
   paths?: string[];
@@ -94,6 +97,7 @@ export interface PartAction {
    * Keys are directory names (e.g. 'startercode'); values are the SHA-256
    * hashes produced by calculateDirectoryHash with the effective exclude
    * patterns. planPush reads these instead of recomputing (Stage 1a Fix 3).
+   * Set on create actions too, so a refused link is known before display.
    */
   dirHashes?: Record<string, string>;
   /** True when part metadata (name) differs from remote and needs updating */
@@ -112,8 +116,15 @@ export interface PartAction {
    *    upload could replace the `docs`/`data` aliases it holds.
    *  - `layout-unverified`: its stored hash is untrusted and could not be
    *    verified against Vocareum's copy (`check` says why).
+   *  - `symlink`: a link in it is refused (spec R3; `detail` names the case
+   *    and the link). Judged on every configured directory, changed or not.
    *  Never in `changedDirectories`. */
   blockedDirectories?: BlockedDirectory[];
+  /** The links each directory in `changedDirectories` follows (spec R5), keyed
+   *  by directory; only directories with at least one. Absent when none.
+   *  Computed by the reconciler before planPush displays anything, on create
+   *  as on update. */
+  followedLinks?: Partial<Record<DirectoryType, FollowedLink[]>>;
   /** Create only: the planned directories of a part this push creates, sorted.
    *  The part has nothing to list at planning, so executePush runs the
    *  hidden-files guard on each after the template copy and before its
@@ -351,6 +362,18 @@ export interface UploadOptions {
   concurrency?: number;
   /** Absolute confinement boundary for local reads (defaults to cwd) */
   workspaceRoot?: string;
+  /**
+   * The upload map, already walked and checked against the plan's hash. When
+   * given, it is what is uploaded and hashed: the directory is not read again,
+   * so the bytes sent are the bytes the caller compared (spec G5).
+   */
+  files?: Record<string, Buffer>;
+  /**
+   * How links are judged when the uploader walks the directory itself (no
+   * `files`). Defaults to `{ workspaceRoot }`; push passes the config path and
+   * assignment path, as planning does.
+   */
+  follow?: FollowOptions;
   /** Course workspace architecture — determines API path prefix for file listing */
   architecture?: 'elite' | 'container';
   /** How `architecture` was established (the push intent's `layoutSource`). */

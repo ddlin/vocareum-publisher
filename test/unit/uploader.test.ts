@@ -6,6 +6,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import * as path from 'path';
 import { uploadDirectory, syncDirectory } from '../../src/core/uploader';
 import { VocareumClient } from '../../src/api/client';
 
@@ -17,6 +18,17 @@ vi.mock('../../src/api/content', () => ({
   deleteFile: vi.fn().mockResolvedValue(true),
   listFiles: vi.fn(),
   probeRemoteDirectory: vi.fn(),
+}));
+
+// The uploader walks with the follow-aware readUploadTree; `walk` stands in
+// for the map it returns (no links, no refusal unless a test says so).
+const walk = vi.hoisted(() => vi.fn());
+vi.mock('../../src/utils/upload-tree', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/utils/upload-tree')>()),
+  readUploadTree: vi.fn(async (dir: string, excludes: string[], opts: unknown) => {
+    const files = await walk(dir, excludes, opts);
+    return files instanceof Error ? { files: {}, followed: [], refusal: { case: 'outside', path: files.message } } : { files, followed: [] };
+  }),
 }));
 
 // Mock the files utility module
@@ -56,6 +68,8 @@ const mockDeleteFile = vi.mocked(deleteFile);
 const mockListFiles = vi.mocked(listFiles);
 const mockProbe = vi.mocked(probeRemoteDirectory);
 const mockReadDirectory = vi.mocked(readDirectory);
+const mockWalk = walk;
+const abs = (rel: string): string => path.resolve(process.cwd(), rel);
 const mockCalculateDirectoryHash = vi.mocked(calculateDirectoryHash);
 
 describe('uploadDirectory', () => {
@@ -68,7 +82,7 @@ describe('uploadDirectory', () => {
   });
 
   it('should read local files, upload, and return result with hash', async () => {
-    mockReadDirectory.mockResolvedValueOnce({
+    mockWalk.mockResolvedValueOnce({
       'main.py': Buffer.from('print("hello")'),
       'utils.py': Buffer.from('def util(): pass'),
     });
@@ -86,7 +100,7 @@ describe('uploadDirectory', () => {
       {}
     );
 
-    expect(mockReadDirectory).toHaveBeenCalledWith('lab1/part1/startercode', undefined);
+    expect(mockWalk).toHaveBeenCalledWith(abs('lab1/part1/startercode'), [], { workspaceRoot: process.cwd() });
     expect(mockUploadContent).toHaveBeenCalledWith(
       mockClient, 'c1', 'a1', 'p1', 'startercode',
       { 'main.py': Buffer.from('print("hello")'), 'utils.py': Buffer.from('def util(): pass') },
@@ -100,8 +114,8 @@ describe('uploadDirectory', () => {
     expect(result.uploaded).toBe(true);
   });
 
-  it('should pass exclude patterns to readDirectory', async () => {
-    mockReadDirectory.mockResolvedValueOnce({ 'file.txt': Buffer.from('ok') });
+  it('should pass exclude patterns to the walk', async () => {
+    mockWalk.mockResolvedValueOnce({ 'file.txt': Buffer.from('ok') });
     mockUploadContent.mockResolvedValueOnce({
       succeeded: ['file.txt'],
       failed: [],
@@ -116,13 +130,13 @@ describe('uploadDirectory', () => {
       { excludePatterns: ['*.pyc', '__pycache__/**'] }
     );
 
-    expect(mockReadDirectory).toHaveBeenCalledWith('lab1/part1/scripts', ['*.pyc', '__pycache__/**']);
+    expect(mockWalk).toHaveBeenCalledWith(abs('lab1/part1/scripts'), ['*.pyc', '__pycache__/**'], { workspaceRoot: process.cwd() });
     // The hash is of the map sent, never a second read of the disk.
     expect(mockCalculateDirectoryHash).not.toHaveBeenCalled();
   });
 
   it('should skip upload when directory is empty', async () => {
-    mockReadDirectory.mockResolvedValueOnce({});
+    mockWalk.mockResolvedValueOnce({});
 
     const result = await uploadDirectory(
       mockClient,
@@ -135,13 +149,13 @@ describe('uploadDirectory', () => {
     expect(mockUploadContent).not.toHaveBeenCalled();
     expect(result.succeeded).toEqual([]);
     expect(result.failed).toEqual([]);
-    // Nothing was sent: the disk's hash, and not an upload.
-    expect(result.directoryHash).toBe('abc123hash');
+    // Nothing was sent: the hash of the empty map walked, and not an upload.
+    expect(result.directoryHash).toBe(hashFileMap({}));
     expect(result.uploaded).toBe(false);
   });
 
   it('S50: hashes the map sent, not the disk after the upload', async () => {
-    mockReadDirectory.mockResolvedValueOnce({ 'a.txt': Buffer.from('a') });
+    mockWalk.mockResolvedValueOnce({ 'a.txt': Buffer.from('a') });
     mockUploadContent.mockResolvedValueOnce({
       succeeded: ['a.txt'],
       failed: [],
@@ -163,7 +177,7 @@ describe('uploadDirectory', () => {
   });
 
   it('should propagate failed files from uploadContent', async () => {
-    mockReadDirectory.mockResolvedValueOnce({
+    mockWalk.mockResolvedValueOnce({
       'ok.py': Buffer.from('ok'),
       'bad.py': Buffer.from('bad'),
     });
@@ -196,7 +210,7 @@ describe('syncDirectory', () => {
   });
 
   it('should upload then skip deletions when syncDeletes is false', async () => {
-    mockReadDirectory.mockResolvedValueOnce({ 'file.py': Buffer.from('code') });
+    mockWalk.mockResolvedValueOnce({ 'file.py': Buffer.from('code') });
     mockUploadContent.mockResolvedValueOnce({
       succeeded: ['file.py'],
       failed: [],
@@ -219,16 +233,13 @@ describe('syncDirectory', () => {
   });
 
   it('should delete remote-only files when syncDeletes is true', async () => {
-    // First call: uploadDirectory reads files
-    mockReadDirectory.mockResolvedValueOnce({ 'keep.py': Buffer.from('keep') });
+    // One walk: the deletion set is computed against the map uploaded.
+    mockWalk.mockResolvedValueOnce({ 'keep.py': Buffer.from('keep') });
     mockUploadContent.mockResolvedValueOnce({
       succeeded: ['keep.py'],
       failed: [],
       directoryHash: '',
     });
-
-    // Second call: syncDirectory reads files again for comparison
-    mockReadDirectory.mockResolvedValueOnce({ 'keep.py': Buffer.from('keep') });
 
     // Remote has an extra file
     mockListFiles.mockResolvedValueOnce([
@@ -259,7 +270,7 @@ describe('syncDirectory', () => {
     ['venv/bin/**', ['venv/bin/**']],
   ])('X9: excluded directory entry (%s)', (_label, patterns) => {
     it('sends no delete request for the entry', async () => {
-      mockReadDirectory.mockResolvedValueOnce({}).mockResolvedValueOnce({});
+      mockWalk.mockResolvedValueOnce({});
       mockListFiles.mockResolvedValueOnce([{ path: 'venv', size: 0 }, { path: 'old.txt', size: 1 }]);
       mockDeleteFile.mockResolvedValue(true);
       mockProbe.mockResolvedValue('directory');
@@ -279,7 +290,7 @@ describe('syncDirectory', () => {
 
   describe('X9: leading ** does not shield stale files', () => {
     function setup(probe: (p: string) => Promise<'directory' | 'absent'>): void {
-      mockReadDirectory.mockResolvedValueOnce({}).mockResolvedValueOnce({});
+      mockWalk.mockResolvedValueOnce({});
       mockListFiles.mockResolvedValueOnce([{ path: 'old.txt', size: 1 }, { path: 'venv', size: 0 }]);
       mockDeleteFile.mockResolvedValue(true);
       mockProbe.mockImplementation(async (_c, _co, _a, _p, _d, entry) => probe(entry));
@@ -318,7 +329,7 @@ describe('syncDirectory', () => {
   });
 
   it('S24: the deferred listing and the probe get the intent architecture and layout source', async () => {
-    mockReadDirectory.mockResolvedValueOnce({ 'a.py': Buffer.from('a') }).mockResolvedValueOnce({ 'a.py': Buffer.from('a') });
+    mockWalk.mockResolvedValueOnce({ 'a.py': Buffer.from('a') });
     mockUploadContent.mockResolvedValueOnce({ succeeded: ['a.py'], failed: [], directoryHash: '' });
     mockListFiles.mockResolvedValueOnce([{ path: 'venv', size: 0 }]);
     mockProbe.mockResolvedValue('directory');
@@ -331,7 +342,7 @@ describe('syncDirectory', () => {
   });
 
   it('passes the layout source to uploadContent, for the invalid-target text', async () => {
-    mockReadDirectory.mockResolvedValueOnce({ 'a.py': Buffer.from('a') });
+    mockWalk.mockResolvedValueOnce({ 'a.py': Buffer.from('a') });
     mockUploadContent.mockResolvedValueOnce({ succeeded: ['a.py'], failed: [], directoryHash: '' });
     await syncDirectory(
       mockClient, 'c1', 'a1', 'p1', 'lab1/part1/scripts', 'scripts',
@@ -343,7 +354,7 @@ describe('syncDirectory', () => {
   });
 
   it('without patterns the delete set is unchanged', async () => {
-    mockReadDirectory.mockResolvedValueOnce({}).mockResolvedValueOnce({});
+    mockWalk.mockResolvedValueOnce({});
     mockListFiles.mockResolvedValueOnce([{ path: 'venv', size: 0 }, { path: 'old.txt', size: 1 }]);
     mockDeleteFile.mockResolvedValue(true);
 
@@ -356,7 +367,7 @@ describe('syncDirectory', () => {
   });
 
   it('uses the approved deletion set without relisting remote files', async () => {
-    mockReadDirectory.mockResolvedValueOnce({ 'keep.py': Buffer.from('keep') });
+    mockWalk.mockResolvedValueOnce({ 'keep.py': Buffer.from('keep') });
     mockUploadContent.mockResolvedValueOnce({
       succeeded: ['keep.py'],
       failed: [],
@@ -373,7 +384,7 @@ describe('syncDirectory', () => {
     );
 
     expect(mockListFiles).not.toHaveBeenCalled();
-    expect(mockReadDirectory).toHaveBeenCalledTimes(1);
+    expect(mockWalk).toHaveBeenCalledTimes(1);
     expect(mockDeleteFile).toHaveBeenCalledWith(
       mockClient, 'c1', 'a1', 'p1', 'startercode', 'approved.py', undefined,
     );
@@ -381,9 +392,7 @@ describe('syncDirectory', () => {
   });
 
   it('should not delete files that exist locally', async () => {
-    mockReadDirectory
-      .mockResolvedValueOnce({ 'a.py': Buffer.from('a'), 'b.py': Buffer.from('b') })
-      .mockResolvedValueOnce({ 'a.py': Buffer.from('a'), 'b.py': Buffer.from('b') });
+    mockWalk.mockResolvedValueOnce({ 'a.py': Buffer.from('a'), 'b.py': Buffer.from('b') });
     mockUploadContent.mockResolvedValueOnce({
       succeeded: ['a.py', 'b.py'],
       failed: [],
@@ -407,9 +416,7 @@ describe('syncDirectory', () => {
   });
 
   it('should handle delete failures gracefully', async () => {
-    mockReadDirectory
-      .mockResolvedValueOnce({ 'keep.py': Buffer.from('keep') })
-      .mockResolvedValueOnce({ 'keep.py': Buffer.from('keep') });
+    mockWalk.mockResolvedValueOnce({ 'keep.py': Buffer.from('keep') });
     mockUploadContent.mockResolvedValueOnce({
       succeeded: ['keep.py'],
       failed: [],
@@ -439,7 +446,7 @@ describe('syncDirectory', () => {
   });
 
   it('should handle listFiles failure gracefully during sync', async () => {
-    mockReadDirectory.mockResolvedValueOnce({ 'file.py': Buffer.from('code') });
+    mockWalk.mockResolvedValueOnce({ 'file.py': Buffer.from('code') });
     mockUploadContent.mockResolvedValueOnce({
       succeeded: ['file.py'],
       failed: [],
@@ -462,7 +469,7 @@ describe('syncDirectory', () => {
   });
 
   it('should propagate upload results through sync', async () => {
-    mockReadDirectory.mockResolvedValueOnce({
+    mockWalk.mockResolvedValueOnce({
       'a.py': Buffer.from('a'),
       'b.py': Buffer.from('b'),
     });
@@ -485,6 +492,72 @@ describe('syncDirectory', () => {
   });
 });
 
+describe('the upload map (issue #34, spec G5)', () => {
+  let mockClient: VocareumClient;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockClient = {} as VocareumClient;
+    mockUploadContent.mockImplementation(async (_c, _co, _a, _p, _d, files) => ({
+      succeeded: Object.keys(files), failed: [], directoryHash: '',
+    }));
+  });
+
+  it('uploads UploadOptions.files as given, without walking or reading the disk again', async () => {
+    const files = { 'a.py': Buffer.from('planned'), 'sub/data.csv': Buffer.from('x,y') };
+    const result = await uploadDirectory(
+      mockClient, 'c1', 'a1', 'p1', 'lab1/part1/startercode', 'startercode', { files },
+    );
+    expect(mockWalk).not.toHaveBeenCalled();
+    expect(mockReadDirectory).not.toHaveBeenCalled();
+    expect(mockUploadContent).toHaveBeenCalledTimes(1);
+    expect(mockUploadContent.mock.calls[0][5]).toBe(files);
+    expect(result.directoryHash).toBe(hashFileMap(files));
+    expect(result.uploaded).toBe(true);
+  });
+
+  it('an empty given map is never uploaded (no reset:1 of nothing)', async () => {
+    const result = await uploadDirectory(
+      mockClient, 'c1', 'a1', 'p1', 'lab1/part1/startercode', 'startercode', { files: {} },
+    );
+    expect(mockUploadContent).not.toHaveBeenCalled();
+    expect(result).toEqual({ succeeded: [], failed: [], directoryHash: hashFileMap({}), uploaded: false });
+  });
+
+  it('without files, walks with the caller\'s FollowOptions (config path, assignment path)', async () => {
+    mockWalk.mockResolvedValueOnce({ 'a.py': Buffer.from('a') });
+    const follow = { workspaceRoot: process.cwd(), configPath: abs('custom.yaml'), assignmentPath: 'lab1' };
+    await uploadDirectory(
+      mockClient, 'c1', 'a1', 'p1', 'lab1/part1/startercode', 'startercode', { follow, excludePatterns: ['*.pyc'] },
+    );
+    expect(mockWalk).toHaveBeenCalledWith(abs('lab1/part1/startercode'), ['*.pyc'], follow);
+    expect(mockReadDirectory).not.toHaveBeenCalled();
+  });
+
+  it('a refused link fails the upload instead of sending the directory without it', async () => {
+    mockWalk.mockResolvedValueOnce(new Error('key'));
+    await expect(uploadDirectory(
+      mockClient, 'c1', 'a1', 'p1', 'lab1/part1/startercode', 'startercode', {},
+    )).rejects.toThrow(/symlink refused \(outside\): key/);
+    expect(mockUploadContent).not.toHaveBeenCalled();
+  });
+
+  it('syncDirectory computes the creation-time deletion set against the map uploaded', async () => {
+    const files = { 'keep.py': Buffer.from('keep'), 'linked.csv': Buffer.from('x') };
+    mockListFiles.mockResolvedValueOnce([
+      { path: 'keep.py', size: 4 }, { path: 'linked.csv', size: 1 }, { path: 'stale.py', size: 1 },
+    ]);
+    mockDeleteFile.mockResolvedValue(true);
+    const result = await syncDirectory(
+      mockClient, 'c1', 'a1', 'p1', 'lab1/part1/startercode', 'startercode', { files, syncDeletes: true },
+    );
+    expect(mockWalk).not.toHaveBeenCalled();
+    expect(mockReadDirectory).not.toHaveBeenCalled();
+    expect(mockUploadContent.mock.calls[0][5]).toBe(files);
+    expect(result.deleted).toEqual(['stale.py']);
+  });
+});
+
 describe('workspace confinement', () => {
   let mockClient: VocareumClient;
 
@@ -498,7 +571,7 @@ describe('workspace confinement', () => {
       uploadDirectory(mockClient, 'c1', 'a1', 'p1', '../../outside/startercode', 'startercode', {})
     ).rejects.toThrow(/escapes/);
     expect(mockUploadContent).not.toHaveBeenCalled();
-    expect(mockReadDirectory).not.toHaveBeenCalled();
+    expect(mockWalk).not.toHaveBeenCalled();
   });
 
   it('uploadDirectory refuses absolute local paths outside the working directory', async () => {

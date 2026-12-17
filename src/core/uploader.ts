@@ -4,16 +4,51 @@
  * Handle file system operations and content uploads.
  */
 
+import * as path from 'path';
 import type { DirectoryType } from '../types/config';
 import type { UploadOptions } from '../types/state';
 import type { UploadResult } from '../types/api';
 import { VocareumClient } from '../api/client';
 import { uploadContent, deleteFile, listFiles, probeRemoteDirectory } from '../api/content';
-import { readDirectory as readLocalDirectory, calculateDirectoryHash, hashFileMap } from '../utils/files';
+import { readDirectory as readLocalDirectory, hashFileMap } from '../utils/files';
+import { readUploadTree, SymlinkRefusedError } from '../utils/upload-tree';
 import { screenExcludedDeletes } from './excluded-deletes';
 import { assertConfinedToWorkspace } from './local-scan';
 import { LoggerEventSink } from '../utils/logger-event-sink';
 import type { EventSink } from './services/event-sink';
+
+/**
+ * The map an upload sends: the caller's, when push already walked the
+ * directory and compared it with the plan, else a follow-aware walk
+ * (`readUploadTree`), never the no-follow `readDirectory`. A refused link
+ * throws rather than uploading a directory without it.
+ *
+ * @param localPath - Local directory path (absolute, or relative to the workspace root)
+ * @param options - Upload options (`files`, `follow`, `excludePatterns`, `workspaceRoot`)
+ * @param events - Event sink for debug output
+ * @returns The upload map, keys `/`-separated
+ * @throws SymlinkRefusedError when the walk refuses a link
+ */
+async function resolveUploadMap(
+  localPath: string,
+  options: UploadOptions,
+  events: EventSink,
+): Promise<Record<string, Buffer>> {
+  // localPath originates in vocareum.yaml: never read/upload outside the
+  // workspace (covers --force-all, which bypasses the change detector's check).
+  const workspaceRoot = options.workspaceRoot ?? process.cwd();
+  await assertConfinedToWorkspace(workspaceRoot, localPath);
+  if (options.files !== undefined) { return options.files; }
+
+  events.emit({ level: 'debug', message: `Reading local directory: ${localPath}` });
+  const walked = await readUploadTree(
+    path.resolve(workspaceRoot, localPath),
+    options.excludePatterns ?? [],
+    options.follow ?? { workspaceRoot: path.resolve(workspaceRoot) },
+  );
+  if (walked.refusal !== undefined) { throw new SymlinkRefusedError(walked.refusal); }
+  return walked.files;
+}
 
 /**
  * Upload directory contents to Vocareum
@@ -37,24 +72,18 @@ export async function uploadDirectory(
   options: UploadOptions,
   events: EventSink = new LoggerEventSink(),
 ): Promise<UploadResult> {
-  // localPath originates in vocareum.yaml — never read/upload outside the
-  // workspace (covers --force-all, which bypasses the change detector's check).
-  const workspaceRoot = options.workspaceRoot ?? process.cwd();
-  await assertConfinedToWorkspace(workspaceRoot, localPath);
-
-  events.emit({ level: 'debug', message: `Reading local directory: ${localPath}` });
-
-  const files = await readLocalDirectory(localPath, options.excludePatterns);
+  const files = await resolveUploadMap(localPath, options, events);
   const fileKeys = Object.keys(files);
 
   if (fileKeys.length === 0) {
-    events.emit({ level: 'debug', message: `Directory ${localPath} is empty, skipping upload` });
-    // Nothing is sent, so the disk's hash stands in, and this is not an
+    // An empty or missing directory is never sent: a reset:1 upload of
+    // nothing would clear Vocareum's copy. Nothing is sent, so this is not an
     // upload: push records no `push` source for it.
+    events.emit({ level: 'debug', message: `Directory ${localPath} is empty, skipping upload` });
     return {
       succeeded: [],
       failed: [],
-      directoryHash: await calculateDirectoryHash(localPath, options.excludePatterns),
+      directoryHash: hashFileMap(files),
       uploaded: false,
     };
   }
@@ -107,7 +136,9 @@ export async function syncDirectory(
   options: UploadOptions,
   events: EventSink = new LoggerEventSink(),
 ): Promise<UploadResult> {
-  // 1. Upload current content
+  // 1. Upload current content. The map is resolved once, so the deletion set
+  // below is computed against exactly what was uploaded.
+  const files = await resolveUploadMap(localPath, options, events);
   const uploadResult = await uploadDirectory(
     client,
     courseId,
@@ -115,7 +146,7 @@ export async function syncDirectory(
     partId,
     localPath,
     directoryType,
-    options,
+    { ...options, files },
     events,
   );
 
@@ -139,8 +170,7 @@ export async function syncDirectory(
               options.architecture,
               options.layoutSource,
             );
-            const localFiles = await readLocalDirectory(localPath, options.excludePatterns);
-            const localFileSet = new Set(Object.keys(localFiles));
+            const localFileSet = new Set(Object.keys(files));
             // An excluded path is invisible to the push, so its absence locally
             // is not a deletion. An entry that may hold excluded content is
             // probed: directories are kept, files are deleted.

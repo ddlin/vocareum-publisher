@@ -109,7 +109,8 @@ async function readRemote(args: RemoteReadArgs): Promise<RemoteRead> {
   }
 
   const prefix = `${dir}/`;
-  const relative: FileMap = {};
+  // Null prototype, as on the upload path: a `__proto__` key stays a file.
+  const relative: FileMap = Object.create(null) as FileMap;
   for (const [key, bytes] of Object.entries(files)) {
     // Only `dir` was read; a key outside it would be a defect, never content to hash.
     if (!key.startsWith(prefix)) { return { ok: false, check: 'zip', reason: `unexpected entry ${key}` }; }

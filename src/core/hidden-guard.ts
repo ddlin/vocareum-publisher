@@ -1,8 +1,11 @@
 import * as path from 'path';
-import { readDirectory, compileExcludedPathMatcher } from '../utils/files';
+import { compileExcludedPathMatcher } from '../utils/files';
+import { listUploadTree, type FollowOptions, type SymlinkRefusal } from '../utils/upload-tree';
 import { hasDotSegment, collapseDotPath } from '../utils/dot-paths';
 import { sanitizeLogString } from '../api/client';
-import { assertConfinedToWorkspace } from './local-scan';
+import { assertConfinedToWorkspace, assertLexicallyInWorkspace, symlinkBlock } from './local-scan';
+import type { DirectoryType } from '../types/config';
+import type { BlockedDirectory } from '../types/state';
 import type { RemoteRead } from './layout-verification';
 
 /** How many collapsed paths a refusal lists; `count` carries the full total. */
@@ -12,22 +15,52 @@ const MAX_REPORTED_PATHS = 20;
 export type HiddenGuardOutcome =
   | { ok: true; emptyUpload?: true }
   | { ok: false; reason: 'hidden-files'; paths: string[]; count: number; copyable: boolean }
-  | { ok: false; reason: 'hidden-check-incomplete'; detail: string };
+  | { ok: false; reason: 'hidden-check-incomplete'; detail: string }
+  | { ok: false; reason: 'symlink'; refusal: SymlinkRefusal };
+
+/**
+ * The block a refusing guard verdict becomes, the same from planning and from
+ * the after-creation guard.
+ *
+ * @param dir - The refused directory
+ * @param outcome - A refusing verdict from {@link guardDirectoryForHidden}
+ * @returns the directory's block
+ */
+export function hiddenOutcomeBlock(
+  dir: DirectoryType,
+  outcome: Exclude<HiddenGuardOutcome, { ok: true }>,
+): BlockedDirectory {
+  if (outcome.reason === 'hidden-files') {
+    return { dir, reason: 'hidden-files', paths: outcome.paths, count: outcome.count, copyable: outcome.copyable };
+  }
+  if (outcome.reason === 'symlink') { return symlinkBlock(dir, outcome.refusal); }
+  return { dir, reason: 'hidden-check-incomplete', detail: outcome.detail };
+}
+
+/** The upload map's paths, or the walk's refusal: a refused directory has no map. */
+export type UploadMapPaths =
+  | { paths: Set<string>; refusal?: undefined }
+  | { paths?: undefined; refusal: SymlinkRefusal };
 
 /**
  * The exact set of relative paths an upload of this directory would send:
- * the keys of `readDirectory` (so symlinks and push-excluded files are absent),
- * with backslashes normalised to `/`.
+ * the keys of the follow-aware walk (`listUploadTree`; no file is read), so a followed link's
+ * path counts as re-sent and push-excluded files are absent (spec R7). A walk
+ * that refuses a link returns no set: that directory is refused `symlink`
+ * (planning already blocked it), never judged on a partial map.
  *
  * @param dirAbs - Absolute local directory
  * @param pushExcludePatterns - Patterns push excludes (`.gitkeep` included)
+ * @param follow - How links are judged (workspace root, config path, assignment path)
  */
 export async function uploadMapPaths(
   dirAbs: string,
-  pushExcludePatterns: string[]
-): Promise<Set<string>> {
-  const files = await readDirectory(dirAbs, pushExcludePatterns);
-  return new Set(Object.keys(files).map((k) => k.replace(/\\/g, '/')));
+  pushExcludePatterns: string[],
+  follow: FollowOptions,
+): Promise<UploadMapPaths> {
+  const walked = await listUploadTree(dirAbs, pushExcludePatterns, follow);
+  if (walked.refusal !== undefined) { return { refusal: walked.refusal }; }
+  return { paths: new Set(walked.entries.map((e) => e.key.replace(/\\/g, '/'))) };
 }
 
 /**
@@ -82,13 +115,16 @@ export function copyingCouldSatisfy(
  * @param args.dirAbs - Absolute local directory
  * @param args.pushExcludePatterns - Patterns push excludes
  * @param args.upload - The upload map when the caller already computed it (read once, not twice)
- * @returns ok, the violating dot paths, or that the check could not be made
+ * @param args.follow - How links are judged when the map is walked here; default: the
+ *   directory is its own workspace, so every link leaving it is refused
+ * @returns ok, the violating dot paths, a link refusal, or that the check could not be made
  */
 export async function checkHiddenFiles(args: {
   remote: RemoteRead | 'unproven';
   dirAbs: string;
   pushExcludePatterns: string[];
   upload?: ReadonlySet<string>;
+  follow?: FollowOptions;
 }): Promise<HiddenGuardOutcome> {
   const { remote } = args;
   if (remote === 'unproven') {
@@ -101,7 +137,14 @@ export async function checkHiddenFiles(args: {
   if (!remote.ok) {
     return { ok: false, reason: 'hidden-check-incomplete', detail: remote.reason };
   }
-  const upload = args.upload ?? await uploadMapPaths(args.dirAbs, args.pushExcludePatterns);
+  let upload = args.upload;
+  if (upload === undefined) {
+    const walked = await uploadMapPaths(
+      args.dirAbs, args.pushExcludePatterns, args.follow ?? { workspaceRoot: args.dirAbs },
+    );
+    if (walked.refusal !== undefined) { return { ok: false, reason: 'symlink', refusal: walked.refusal }; }
+    upload = walked.paths;
+  }
   const remotePaths = Object.keys(remote.files);
   const violations = findHiddenViolations(remotePaths, upload);
   if (violations.length === 0) { return { ok: true }; }
@@ -120,6 +163,8 @@ export async function checkHiddenFiles(args: {
  * so both decide alike. An empty upload map is not read: the uploader sends
  * nothing for it, so no `reset: 1` can delete anything. That pass says so
  * (`emptyUpload`), because it holds only while the directory stays empty.
+ * A walk that refuses a link is `symlink` (R7): the directory is refused for
+ * its link, not judged on a partial map, and Vocareum's copy is not read.
  * Never throws: a
  * missing or unreadable local tree, a workspace escape or a throw out of
  * `read` is `hidden-check-incomplete` with a sanitized detail.
@@ -128,6 +173,8 @@ export async function checkHiddenFiles(args: {
  * @param args.key - Directory key relative to the workspace (assignment/part/dir)
  * @param args.pushExcludePatterns - `publishExcludePatterns(config)`
  * @param args.read - Vocareum's copy, or `'unproven'`; called only for a non-empty upload map
+ * @param args.configPath - Absolute config path, for the walk's `config-file` rule
+ * @param args.assignmentPath - Workspace-relative assignment path, for the walk's dot rule
  * @returns the verdict for this directory
  */
 export async function guardDirectoryForHidden(args: {
@@ -135,11 +182,23 @@ export async function guardDirectoryForHidden(args: {
   key: string;
   pushExcludePatterns: string[];
   read: () => Promise<RemoteRead | 'unproven'>;
+  configPath?: string;
+  assignmentPath?: string;
 }): Promise<HiddenGuardOutcome> {
   try {
+    assertLexicallyInWorkspace(args.baseDir, args.key);
+    const workspaceRoot = path.resolve(args.baseDir);
+    const dirAbs = path.resolve(workspaceRoot, args.key);
+    const walked = await uploadMapPaths(dirAbs, args.pushExcludePatterns, {
+      workspaceRoot,
+      ...(args.configPath !== undefined ? { configPath: args.configPath } : {}),
+      ...(args.assignmentPath !== undefined ? { assignmentPath: args.assignmentPath } : {}),
+    });
+    // The walk judges a directory linked out of the workspace (`outside`)
+    // before the confinement check would call it an incomplete check.
+    if (walked.refusal !== undefined) { return { ok: false, reason: 'symlink', refusal: walked.refusal }; }
     await assertConfinedToWorkspace(args.baseDir, args.key);
-    const dirAbs = path.resolve(args.baseDir, args.key);
-    const upload = await uploadMapPaths(dirAbs, args.pushExcludePatterns);
+    const upload = walked.paths;
     if (upload.size === 0) { return { ok: true, emptyUpload: true }; }
     const remote = await args.read();
     return await checkHiddenFiles({ remote, dirAbs, pushExcludePatterns: args.pushExcludePatterns, upload });

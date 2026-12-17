@@ -15,9 +15,9 @@
 
 import * as path from 'path';
 import { promises as fs } from 'fs';
-import { calculateDirectoryHash } from '../utils/files';
+import { hashUploadTree, type FollowedLink, type FollowOptions, type SymlinkRefusal } from '../utils/upload-tree';
 import type { PullZipSettings } from '../utils/zip-switches';
-import { isPathConfinedToBase } from '../utils/path-security';
+import { isLexicallyInside, isPathConfinedToBase } from '../utils/path-security';
 import {
   ELITE_DIRECTORIES,
   CONTAINER_DIRECTORIES,
@@ -29,6 +29,10 @@ import {
   type PublishHistory,
 } from '../types/config';
 import type { BlockedDirectory } from '../types/state';
+import {
+  symlinkBlockedMessage, followedLinkStatusMessage, followedLinkKey, followedLinkDedupKey,
+  symlinkFollowedData, symlinkBlockedData,
+} from './symlink-diagnostics';
 
 /**
  * Local content-sync status.
@@ -62,8 +66,21 @@ export interface AssignmentScan {
   parts: PartScan[];
 }
 
+/**
+ * A diagnostic the scan found: the same codes, wording and data as push emits
+ * for the same link, so `status --json` and `push` tell one story.
+ */
+export interface ScanDiagnostic {
+  code: 'symlink_followed' | 'directory_blocked';
+  level: 'warn' | 'error';
+  message: string;
+  data: Record<string, unknown>;
+}
+
 export interface LocalScanResult {
   assignments: AssignmentScan[];
+  /** Followed links (`symlink_followed`) and refused directories (`directory_blocked`), one per directory and link path. */
+  diagnostics: ScanDiagnostic[];
   summary: {
     synced: number;
     needs_publish: number;
@@ -192,11 +209,6 @@ export function excludePatternWarningMessage(w: ExcludePatternWarning): string {
 }
 
 /**
- * Result of change detection: the list of changed directories plus the
- * per-directory hash computed during the scan. planPush reads these hashes
- * directly instead of recomputing them (see reconciler.ts — Stage 1a Fix 3).
- */
-/**
  * Stored in `content_state` (in place of a hash) for a directory that a pull
  * could not download completely. Push uploads a changed directory with
  * `reset: 1`, which clears it on Vocareum first, so uploading such a directory
@@ -218,14 +230,35 @@ export const INCOMPLETE_PULL_MARKER = 'incomplete-pull';
  */
 export const PUSH_INCOMPLETE_MARKER = 'push-incomplete';
 
+/**
+ * Result of change detection: the list of changed directories plus the
+ * per-directory hash computed during the scan. planPush reads these hashes
+ * directly instead of recomputing them (see reconciler.ts — Stage 1a Fix 3).
+ */
 export interface ChangedDirectoriesResult {
   changedDirs: DirectoryType[];
-  /** Hash computed for every directory in the input set (changed or not). */
+  /** Hash computed for every directory in the input set (changed or not),
+   *  except blocked ones. */
   hashes: Record<string, string>;
   /** Directories push must not upload: first those whose last pull was
    *  incomplete (INCOMPLETE_PULL_MARKER, reason `incomplete-pull`), then the
-   *  caller's refusals. Never in `changedDirs`, never in `hashes`. */
+   *  caller's refusals, then those whose walk refused a link (reason
+   *  `symlink`). Never in `changedDirs`, never in `hashes`. */
   blockedDirs: BlockedDirectory[];
+  /** The links each hashed directory follows (spec R5), changed or not; only
+   *  directories with at least one. */
+  followed: Partial<Record<DirectoryType, FollowedLink[]>>;
+}
+
+/** A directory's hash with the links its walk followed. */
+export interface WalkedHash {
+  hash: string;
+  followed: FollowedLink[];
+}
+
+/** The `symlink` block for a walk's refusal: `detail` is `"<case>: <path>"`. */
+export function symlinkBlock(dir: DirectoryType, refusal: SymlinkRefusal): BlockedDirectory {
+  return { dir, reason: 'symlink', detail: `${refusal.case}: ${refusal.path}` };
 }
 
 /**
@@ -235,10 +268,17 @@ export interface ChangedDirectoriesResult {
  * the publisher records in content_state. The newest history entry is used
  * even when failed: its content_state is what a retrying push compares to.
  *
+ * Every uploadable directory is walked, under forceAll too, so a refused link
+ * is reported even when the directory's hash did not move (spec R4): a refused
+ * link adds nothing to the hash, which would otherwise hide it.
+ *
  * Returns both the changed directory list and the per-directory hashes computed
  * during the scan so callers can carry the hashes forward without recomputing.
  *
  * @param baseDir - Directory assignment paths are relative to (defaults to cwd)
+ * @param knownHashes - Walks the layout gate already took, reused as they are
+ * @param configPath - Absolute config path, so a link to it is refused
+ *   (`config-file`); defaults to `<baseDir>/vocareum.yaml`
  */
 export async function detectChangedDirectories(
   assignmentPath: string,
@@ -249,13 +289,18 @@ export async function detectChangedDirectories(
   excludePatterns: string[] = [],
   baseDir: string = '.',
   refused: ReadonlyMap<DirectoryType, BlockedDirectory> = new Map(),
-  knownHashes: ReadonlyMap<DirectoryType, string> = new Map(),
+  knownHashes: ReadonlyMap<DirectoryType, WalkedHash> = new Map(),
+  configPath?: string,
 ): Promise<ChangedDirectoriesResult> {
-  // Confinement comes first — including under forceAll, whose returned list
-  // the publisher will read and upload.
-  await assertConfinedToWorkspace(baseDir, path.join(assignmentPath, partPath));
+  // Lexical confinement of the part path comes first — including under
+  // forceAll, whose returned list the publisher will read and upload. Each
+  // synced directory is then judged by its walk (spec R1): one that resolves
+  // out of the workspace (itself a link, or under a linked part or assignment
+  // path) refuses only itself.
+  assertLexicallyInWorkspace(baseDir, path.join(assignmentPath, partPath));
 
   const hashes: Record<string, string> = {};
+  const followed: Partial<Record<DirectoryType, FollowedLink[]>> = {};
   // Checked before forceAll: --force-all re-uploads everything, which is
   // exactly the reset:1 upload that would delete the files the pull missed.
   // Refusals (push's layout check) leave before forceAll too, for the same
@@ -268,52 +313,47 @@ export async function detectChangedDirectories(
     ...directories.filter((dir) => !incomplete.includes(dir) && refused.has(dir))
       .map((dir) => refused.get(dir) as BlockedDirectory),
   ];
-  const uploadable = directories.filter(dir => !blockedDirs.some((b) => b.dir === dir));
-  // A hash the layout gate already took is reused, never retaken: the gate
-  // decided whether to verify from those bytes, so a file saved in between
-  // must not turn a skipped verification into an upload.
-  const hashOf = async (dir: DirectoryType, key: string): Promise<string> => {
-    const known = knownHashes.get(dir);
-    if (known !== undefined) { return known; }
-    await assertConfinedToWorkspace(baseDir, key);
-    // Same exclude patterns as the publisher, so the hashes compare.
-    return calculateDirectoryHash(path.resolve(baseDir, key), excludePatterns);
+  const candidates = directories.filter(dir => !blockedDirs.some((b) => b.dir === dir));
+  const workspaceRoot = path.resolve(baseDir);
+  const follow: FollowOptions = {
+    workspaceRoot,
+    assignmentPath,
+    ...(configPath !== undefined ? { configPath } : {}),
   };
 
-  if (forceAll) {
-    // Under forceAll every directory is considered changed.  Still compute
-    // hashes so planPush can carry them forward without a second traversal.
-    for (const dir of uploadable) {
+  // A walk the layout gate already took is reused, never retaken: the gate
+  // decided whether to verify from those bytes, so a file saved in between
+  // must not turn a skipped verification into an upload.
+  const uploadable: DirectoryType[] = [];
+  for (const dir of candidates) {
+    let walked = knownHashes.get(dir);
+    if (walked === undefined) {
+      // Same exclude patterns as the publisher, so the hashes compare.
       const key = path.join(assignmentPath, partPath, dir);
-      hashes[dir] = await hashOf(dir, key);
+      const result = await hashUploadTree(path.resolve(workspaceRoot, key), excludePatterns, follow);
+      if (result.refusal !== undefined) {
+        blockedDirs.push(symlinkBlock(dir, result.refusal));
+        continue;
+      }
+      walked = { hash: result.hash, followed: result.followed };
     }
-    return { changedDirs: uploadable, hashes, blockedDirs };
+    hashes[dir] = walked.hash;
+    if (walked.followed.length > 0) { followed[dir] = walked.followed; }
+    uploadable.push(dir);
   }
 
-  if (!lastPublishHistory?.content_state) {
-    // No history: all directories are considered changed (none can be
-    // blocked, as both kinds of block are read from history).
-    for (const dir of uploadable) {
-      const key = path.join(assignmentPath, partPath, dir);
-      hashes[dir] = await hashOf(dir, key);
-    }
-    return { changedDirs: uploadable, hashes, blockedDirs };
+  // Under forceAll every directory is considered changed. With no history
+  // all are too (none can be blocked by history, as both kinds of block are
+  // read from it).
+  if (forceAll || !lastPublishHistory?.content_state) {
+    return { changedDirs: uploadable, hashes, blockedDirs, followed };
   }
 
-  const changedDirs: DirectoryType[] = [];
-
-  for (const dir of uploadable) {
-    const key = path.join(assignmentPath, partPath, dir);
-    const currentHash = await hashOf(dir, key);
-    hashes[dir] = currentHash;
-    const previousHash = lastPublishHistory.content_state[key];
-
-    if (currentHash !== previousHash) {
-      changedDirs.push(dir);
-    }
-  }
-
-  return { changedDirs, hashes, blockedDirs };
+  const state = lastPublishHistory.content_state;
+  const changedDirs = uploadable.filter(
+    (dir) => hashes[dir] !== state[path.join(assignmentPath, partPath, dir)],
+  );
+  return { changedDirs, hashes, blockedDirs, followed };
 }
 
 /**
@@ -324,14 +364,23 @@ export async function detectChangedDirectories(
  * - `pending_create`: assignment has no assignment_id (push would create it)
  * - `needs_publish` / `synced`: hash comparison against the latest history entry
  */
-export async function scanLocalContent(config: Config, baseDir: string = '.'): Promise<LocalScanResult> {
+export async function scanLocalContent(
+  config: Config,
+  baseDir: string = '.',
+  configPath?: string,
+): Promise<LocalScanResult> {
   const lastHistory = latestHistoryEntry(config);
   const excludePatterns = publishExcludePatterns(config);
 
   const assignments: AssignmentScan[] = [];
+  const diagnostics: ScanDiagnostic[] = [];
+  // One `symlink_followed` per (assignment, part, directory, path), as push (spec R5).
+  const seen = new Set<string>();
 
   for (const assignment of config.assignments) {
-    assignments.push(await scanAssignment(config, assignment, lastHistory, excludePatterns, baseDir));
+    assignments.push(
+      await scanAssignment(config, assignment, lastHistory, excludePatterns, baseDir, configPath, diagnostics, seen)
+    );
   }
 
   const summary = { synced: 0, needs_publish: 0, unknown: 0, pending_create: 0, unlinked: 0, error: 0 };
@@ -339,7 +388,7 @@ export async function scanLocalContent(config: Config, baseDir: string = '.'): P
     summary[a.status] += 1;
   }
 
-  return { assignments, summary };
+  return { assignments, summary, diagnostics };
 }
 
 /**
@@ -369,6 +418,21 @@ export async function assertConfinedToWorkspace(baseDir: string, relPath: string
   }
 }
 
+/**
+ * Lexical-only variant for push planning's part path: `../` or an absolute
+ * path in vocareum.yaml is a config error for the whole assignment. A part
+ * path that is lexically inside but resolves outside through a symlink is not
+ * checked here: each synced directory under it is judged by its walk and
+ * refused per directory (`symlink`, `outside`; spec R1).
+ */
+export function assertLexicallyInWorkspace(baseDir: string, relPath: string): void {
+  if (!isLexicallyInside(baseDir, path.resolve(baseDir, relPath))) {
+    throw new Error(
+      `Refusing to access "${relPath}": path escapes the workspace (check vocareum.yaml assignment/part paths)`
+    );
+  }
+}
+
 function errorPart(part: Part, directories: DirectoryType[]): PartScan {
   return {
     path: part.path,
@@ -383,7 +447,10 @@ async function scanAssignment(
   assignment: Assignment,
   lastHistory: PublishHistory | undefined,
   excludePatterns: string[],
-  baseDir: string
+  baseDir: string,
+  configPath: string | undefined,
+  diagnostics: ScanDiagnostic[],
+  seen: Set<string>,
 ): Promise<AssignmentScan> {
   const parts: PartScan[] = [];
   const hasHistory = lastHistory?.content_state !== undefined;
@@ -391,7 +458,13 @@ async function scanAssignment(
   // Confinement is checked even when there is no history (and even with zero
   // parts): the extension walks assignment paths for display, so escaping
   // paths must surface as errors regardless of scan depth.
-  const assignmentConfined = await isConfinedToWorkspace(baseDir, assignment.path);
+  // Lexical only, as in push planning: a path that resolves out through a link
+  // is judged per directory by the walk (spec R1), not as a whole.
+  // With no parts there is no directory to judge, so the realpath check stays
+  // for the assignment path alone.
+  const assignmentConfined = assignment.parts.length === 0
+    ? await isConfinedToWorkspace(baseDir, assignment.path)
+    : isLexicallyInside(baseDir, path.resolve(baseDir, assignment.path));
   if (!assignmentConfined) {
     return {
       path: assignment.path,
@@ -405,29 +478,23 @@ async function scanAssignment(
   for (const part of assignment.parts) {
     const directories = directoriesForPart(config, part);
 
-    if (!await isConfinedToWorkspace(baseDir, path.join(assignment.path, part.path))) {
+    if (!isLexicallyInside(baseDir, path.resolve(baseDir, path.join(assignment.path, part.path)))) {
       parts.push(errorPart(part, directories));
-      continue;
-    }
-
-    if (!hasHistory) {
-      parts.push({
-        path: part.path,
-        part_id: part.part_id,
-        status: 'unknown',
-        directories: directories.map((directory) => ({ directory, status: 'unknown' as const })),
-      });
       continue;
     }
 
     const directoryScans: DirectoryScan[] = [];
     for (const directory of directories) {
       directoryScans.push(
-        await scanDirectory(assignment.path, part.path, directory, lastHistory, excludePatterns, baseDir)
+        await scanDirectory(
+          assignment, part, directory, hasHistory ? lastHistory : undefined, excludePatterns, baseDir,
+          configPath, diagnostics, seen,
+        )
       );
     }
 
     const partStatus: PartLevelStatus = directoryScans.some((d) => d.status === 'error') ? 'error'
+      : !hasHistory ? 'unknown'
       : directoryScans.some((d) => d.status === 'needs_publish') ? 'needs_publish'
       : 'synced';
 
@@ -472,39 +539,65 @@ async function scanAssignment(
  * EACCES), hence the explicit stat here.
  */
 async function scanDirectory(
-  assignmentPath: string,
-  partPath: string,
+  assignment: Assignment,
+  part: Part,
   directory: DirectoryType,
   lastHistory: PublishHistory | undefined,
   excludePatterns: string[],
-  baseDir: string
+  baseDir: string,
+  configPath: string | undefined,
+  diagnostics: ScanDiagnostic[],
+  seen: Set<string>,
 ): Promise<DirectoryScan> {
-  const relPath = path.join(assignmentPath, partPath, directory);
+  const relPath = path.join(assignment.path, part.path, directory);
   const absPath = path.resolve(baseDir, relPath);
-
-  // The directory name is enum-constrained, but the directory itself can be a
-  // symlink pointing out of the workspace — re-check confinement at this level.
-  if (!await isConfinedToWorkspace(baseDir, relPath)) {
-    return { directory, status: 'error' };
-  }
 
   try {
     await fs.stat(absPath);
   } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    // A dangling or looping link is the walk's to judge (a `symlink` refusal).
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ELOOP') {
       return { directory, status: 'error' };
     }
     // ENOENT: fall through — hashes as 'empty', same as the push pipeline.
   }
 
   try {
-    const { changedDirs, blockedDirs } = await detectChangedDirectories(
-      assignmentPath, partPath, [directory], lastHistory, false, excludePatterns, baseDir
+    // The walk judges the directory itself (spec R1): one that resolves out of
+    // the workspace, itself or under a linked part path, is refused alone.
+    const { changedDirs, blockedDirs, followed } = await detectChangedDirectories(
+      assignment.path, part.path, [directory], lastHistory, false, excludePatterns, baseDir,
+      undefined, undefined, configPath,
     );
-    // A directory an incomplete pull left behind is neither synced nor
-    // publishable — push refuses it. 'error' is never masked by roll-up.
+    for (const link of followed[directory] ?? []) {
+      const key = followedLinkDedupKey(assignment.path, part.path, directory, link.path);
+      if (seen.has(key)) { continue; }
+      seen.add(key);
+      diagnostics.push({
+        code: 'symlink_followed',
+        level: 'warn',
+        message: followedLinkStatusMessage(followedLinkKey(relPath, link.path), link.target),
+        data: symlinkFollowedData(assignment.name, part.path, directory, link),
+      });
+    }
+    // A directory an incomplete pull left behind, or a refused link, is
+    // neither synced nor publishable — push refuses it. 'error' is never
+    // masked by roll-up.
+    for (const block of blockedDirs) {
+      if (block.reason !== 'symlink') { continue; }
+      diagnostics.push({
+        code: 'directory_blocked',
+        level: 'error',
+        message: symlinkBlockedMessage(relPath, block.detail),
+        data: symlinkBlockedData(part.part_id, block.dir, block.detail),
+      });
+    }
     if (blockedDirs.length > 0) {
       return { directory, status: 'error' };
+    }
+    if (lastHistory?.content_state === undefined) {
+      return { directory, status: 'unknown' };
     }
     return { directory, status: changedDirs.length > 0 ? 'needs_publish' : 'synced' };
   } catch {

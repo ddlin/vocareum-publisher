@@ -205,7 +205,7 @@ class World {
     await fs.mkdir(path.dirname(this.abs(rel)), { recursive: true });
     await fs.writeFile(this.abs(rel), data);
   }
-  async hash(dir: string): Promise<string> { return calculateDirectoryHash(this.abs(dir), EXCLUDE); }
+  async hash(dir: string): Promise<string> { return calculateDirectoryHash(this.abs(dir), EXCLUDE, { workspaceRoot: this.root }); }
   async cleanup(): Promise<void> {
     if (this.root !== '') { await fs.rm(this.root, { recursive: true, force: true }); }
   }
@@ -538,7 +538,7 @@ describe('pull layout: drift', () => {
 
     expect(w.tree.requests('start')).toEqual([]);
     expect(allDiffs(run)).toEqual(['modified scripts/run.sh']);
-    expect(state(run.config)[KEY('scripts')]).toBe(await calculateDirectoryHash(w.abs('scripts'), [...EXCLUDE, '*.log']));
+    expect(state(run.config)[KEY('scripts')]).toBe(await calculateDirectoryHash(w.abs('scripts'), [...EXCLUDE, '*.log'], { workspaceRoot: w.root }));
     expect(state(run.config)[KEY('startercode')]).toBe(await w.hash('startercode'));
     expect(sources(run.config)).toEqual({});
   });

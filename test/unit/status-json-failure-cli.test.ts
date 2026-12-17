@@ -93,6 +93,6 @@ describe('envelope schema version', () => {
     }
     const doc = JSON.parse(stdout.trim()) as { schema_version: string; error: { code: string } };
     expect(doc.error.code).toBe('usage');
-    expect(doc.schema_version).toBe('1.2');
+    expect(doc.schema_version).toBe('1.3');
   });
 });

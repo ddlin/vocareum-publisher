@@ -4,7 +4,8 @@
  * subdirectory) is not proven to match Vocareum. When it also has changes to
  * pull, apply keeps its stored hash (or marks it incomplete-pull when there
  * was none), drops its source, records a failure and counts it. A skip alone
- * stays a warning.
+ * stays a warning, except that a skipped file link drops its directory's
+ * source (#34 D6); a link whose target equals Vocareum's file is not skipped.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'fs';
@@ -38,7 +39,10 @@ import type { PullContext } from '../../src/core/services/context';
 import type { LockedSession } from '../../src/core/session';
 import { isPathConfinedToBase } from '../../src/utils/path-security';
 import { INCOMPLETE_PULL_MARKER } from '../../src/core/local-scan';
-import { serializePullInspection } from '../../src/commands/pull';
+import { serializePullInspection, pullResultToOutcome } from '../../src/commands/pull';
+import type { HashRefresh } from '../../src/core/services/pull-service';
+import { calculateDirectoryHash } from '../../src/utils/files';
+import { publishExcludePatterns } from '../../src/core/local-scan';
 
 let workspaceRoot: string;
 
@@ -234,7 +238,7 @@ describe('pull keeps the hash of a directory with a skipped path (#30)', () => {
     expect((applied.entry as { content_source?: Record<string, string> } | undefined)?.content_source?.['asn1/startercode']).toBeUndefined();
   });
 
-  it('local_symlink with the same content + another change → still skipped: hash kept, failure (hashes ignore symlinks, #34)', async () => {
+  it('S9 (#30 updated): local_symlink with the same content + another change → compared, not skipped: hash advanced, success, link untouched', async () => {
     await put('asn1/target.txt', 'SAME');
     await put('asn1/startercode/a.py', 'old');
     await fs.symlink('../target.txt', path.join(workspaceRoot, 'asn1/startercode/linked.txt'));
@@ -244,13 +248,14 @@ describe('pull keeps the hash of a directory with a skipped path (#30)', () => {
     });
     const config = withHistory(makeConfig(['startercode']), OLD);
     const run = await driftCheck(config);
-    expect(skipCodes(run)).toEqual([expect.objectContaining({ path: 'startercode/linked.txt', reason: 'local_symlink' })]);
+    expect(skipCodes(run)).toEqual([]);
     const applied = await applyDrift(config, run);
-    expect(applied.result.filesNotWritten).toBe(1);
-    expect(applied.result.directoriesNotSynced).toBe(1);
-    expect(applied.entry?.status).toBe('failed');
-    expect(applied.entry?.content_state['asn1/startercode']).toBe('OLD-SC');
+    expect(applied.result.filesNotWritten).toBe(0);
+    expect(applied.result.directoriesNotSynced).toBe(0);
+    expect(applied.entry?.status).toBe('success');
+    expect(applied.entry?.content_state['asn1/startercode']).not.toBe('OLD-SC');
     expect((await fs.lstat(path.join(workspaceRoot, 'asn1/startercode/linked.txt'))).isSymbolicLink()).toBe(true);
+    expect(await read('asn1/target.txt')).toBe('SAME');
   });
 
   it('a skip alone (nothing else to pull anywhere) → warning only, no drift entry, nothing written', async () => {
@@ -429,5 +434,305 @@ describe('pull keeps the hash of a directory with a skipped path (#30)', () => {
     expect(await read('asn1/startercode/linked.txt')).toBe('REMOTE');
     expect(applied.entry?.status).toBe('success');
     expect(applied.entry?.content_state['asn1/startercode']).not.toBe('OLD-SC');
+  });
+});
+
+/**
+ * #34 R9 / D6: pull reads a local file link's target, read-only, by the R1
+ * rules. Equal bytes count as compared (S9); a link that differs or does not
+ * follow is skipped and drops its directory's `content_source`, even when
+ * nothing else changed (S10, S11 in push-follow-symlinks.test.ts).
+ */
+describe('pull trust and equal bytes (#34 R9, D6)', () => {
+  const ZIP = { enabled: true, timeoutMs: 600_000 };
+  const SC = 'asn1/startercode';
+
+  /** `withHistory` plus a `push` source on each stored key. */
+  function trusted(config: Config, stored: Record<string, string>): Config {
+    const base = withHistory(config, stored);
+    return {
+      ...base,
+      publish_history: [{
+        ...base.publish_history![0],
+        content_source: Object.fromEntries(Object.keys(stored).map((k) => [k, 'push'])),
+      }],
+    } as Config;
+  }
+
+  const sourceOf = (entry: HistoryEntry | undefined): Record<string, string> | undefined =>
+    (entry as { content_source?: Record<string, string> } | undefined)?.content_source;
+
+  interface FullRun extends DriftRun { refreshes: HashRefresh[] }
+
+  async function fullCheck(config: Config): Promise<FullRun> {
+    const codes: DriftRun['codes'] = [];
+    const refreshes: HashRefresh[] = [];
+    const drift = await detectContentDrift(
+      config, {} as never, new Set<string>(), workspaceRoot,
+      (_m, d) => { if (d !== undefined) { codes.push(d as DriftRun['codes'][number]); } },
+      undefined, undefined, ZIP, undefined, refreshes, undefined, path.join(workspaceRoot, 'vocareum.yaml'),
+    );
+    return { drift, codes, refreshes };
+  }
+
+  async function applyWith(
+    config: Config, run: FullRun, action: 'pull' | 'keep' | 'skip', mode: { batch: boolean },
+  ): Promise<ApplyRun & { r: PullResolver }> {
+    const { ctx, events } = makeCtx(config);
+    const applyConfigUpdate = vi.fn().mockResolvedValue(undefined);
+    const inspection: PullInspection = {
+      orphans: [], stale: [], settingsDrift: [], contentDrift: run.drift, hashRefresh: run.refreshes,
+    };
+    const r = resolver({ resolveContentDriftAction: vi.fn().mockResolvedValue(action) });
+    const result = await applyPull({ applyConfigUpdate } as LockedSession, ctx,
+      { batch: mode.batch, nonInteractive: !mode.batch, verbose: false, skipContent: false }, inspection, r);
+    return { events: events.drain(), result, entry: historyEntry(applyConfigUpdate), r };
+  }
+
+  async function localHash(rel: string): Promise<string> {
+    return calculateDirectoryHash(path.join(workspaceRoot, rel), publishExcludePatterns(makeConfig()),
+      { workspaceRoot, configPath: path.join(workspaceRoot, 'vocareum.yaml'), assignmentPath: 'asn1' });
+  }
+
+  it('S9: equal linked file → no symlink_skipped, hash refreshed, source kept', async () => {
+    await put('asn1/shared/data.csv', 'SAME');
+    await put('asn1/startercode/a.py', 'same');
+    await fs.symlink('../shared/data.csv', path.join(workspaceRoot, 'asn1/startercode/data.csv'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.py': Buffer.from('same'),
+      'startercode/data.csv': Buffer.from('SAME'),
+    });
+    const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
+    const run = await fullCheck(config);
+    expect(skipCodes(run)).toEqual([]);
+    expect(run.drift).toEqual([]);
+    const hash = await localHash(SC);
+    expect(run.refreshes).toEqual([expect.objectContaining({ stateKey: SC, hash })]);
+
+    const applied = await applyWith(config, run, 'pull', { batch: true });
+    expect(applied.result.hashesRefreshed).toBe(1);
+    expect(applied.entry?.status).toBe('success');
+    expect(applied.entry?.content_state[SC]).toBe(hash);
+    expect(sourceOf(applied.entry)?.[SC]).toBe('container');
+  });
+
+  it('S10: link outside the workspace → skipped, content_source dropped, exit 0', async () => {
+    const outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vocgit-skip-outside-')));
+    try {
+      await fs.writeFile(path.join(outside, 'key.txt'), 'REMOTE');
+      await put('asn1/startercode/a.py', 'same');
+      await fs.symlink(path.join(outside, 'key.txt'), path.join(workspaceRoot, 'asn1/startercode/key.txt'));
+      mockDownloadContent.mockResolvedValue({
+        'startercode/a.py': Buffer.from('same'),
+        'startercode/key.txt': Buffer.from('REMOTE'),
+      });
+      const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
+      const run = await fullCheck(config);
+      expect(skipCodes(run)).toContainEqual(expect.objectContaining({ path: 'startercode/key.txt', reason: 'escapes_part' }));
+      expect(run.drift[0].partsDrift[0].fileDiffs).toEqual([]);
+      expect(run.drift[0].partsDrift[0].trustDrops).toEqual([SC]);
+
+      const applied = await applyWith(config, run, 'skip', { batch: false });
+      // Nothing to pull, so nothing to ask: no prompt, no skip, exit 0.
+      expect(applied.r.resolveContentDriftAction).not.toHaveBeenCalled();
+      expect(applied.result.skipped).toBe(0);
+      expect(applied.result.filesNotWritten).toBe(0);
+      expect(pullResultToOutcome(applied.result, { hasFindings: applied.result.skipped > 0, failures: 0 }).category)
+        .toBeUndefined();
+      expect(applied.entry?.status).toBe('success');
+      expect(applied.entry?.failed).toBeUndefined();
+      expect(applied.entry?.content_state[SC]).toBe('OLD-SC');
+      expect(sourceOf(applied.entry)?.[SC]).toBeUndefined();
+      expect(await fs.readFile(path.join(outside, 'key.txt'), 'utf8')).toBe('REMOTE');
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('a differing link in a directory with no stored source → nothing to drop, no drift entry', async () => {
+    await put('asn1/shared/data.csv', 'LOCAL');
+    await fs.mkdir(path.join(workspaceRoot, SC), { recursive: true });
+    await fs.symlink('../shared/data.csv', path.join(workspaceRoot, 'asn1/startercode/data.csv'));
+    mockDownloadContent.mockResolvedValue({ 'startercode/data.csv': Buffer.from('REMOTE') });
+    const run = await fullCheck(withHistory(makeConfig(['startercode']), { [SC]: 'OLD-SC' }));
+    expect(skipCodes(run)).toEqual([expect.objectContaining({ reason: 'local_symlink' })]);
+    expect(run.drift).toEqual([]);
+  });
+
+  it('Review Focus 5: equal linked file plus another drifted file → apply writes only the other file, no throw, link untouched', async () => {
+    await put('asn1/shared/data.csv', 'SAME');
+    await put('asn1/startercode/a.py', 'old');
+    await fs.symlink('../shared/data.csv', path.join(workspaceRoot, 'asn1/startercode/data.csv'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.py': Buffer.from('new'),
+      'startercode/data.csv': Buffer.from('SAME'),
+    });
+    const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
+    const run = await fullCheck(config);
+    expect(skipCodes(run)).toEqual([]);
+    const part = run.drift[0].partsDrift[0];
+    expect(part.fileDiffs).toEqual([{ filePath: 'startercode/a.py', status: 'modified' }]);
+    // Never handed to the write map: writeFileUnderBase refuses a final link.
+    expect(Object.keys(part.remoteFiles)).toEqual(['startercode/a.py']);
+    expect(part.trustDrops).toBeUndefined();
+    // Still counted in the read, so the source can be written.
+    expect(part.directoryReads?.startercode?.cleanDiskRead).toBe(true);
+
+    const applied = await applyWith(config, run, 'pull', { batch: true });
+    expect(await read('asn1/startercode/a.py')).toBe('new');
+    expect((await fs.lstat(path.join(workspaceRoot, 'asn1/startercode/data.csv'))).isSymbolicLink()).toBe(true);
+    expect(await fs.readlink(path.join(workspaceRoot, 'asn1/startercode/data.csv'))).toBe('../shared/data.csv');
+    expect(await read('asn1/shared/data.csv')).toBe('SAME');
+    expect(applied.entry?.status).toBe('success');
+    expect(applied.entry?.content_state[SC]).toBe(await localHash(SC));
+    expect(sourceOf(applied.entry)?.[SC]).toBe('container');
+  });
+
+  it.each([
+    ['--batch (pull)', 'pull', true],
+    ['non-interactive skip', 'skip', false],
+    ['keep', 'keep', false],
+  ] as const)('trustDrops under %s still drop the source', async (_label, action, batch) => {
+    await put('asn1/shared/data.csv', 'LOCAL');
+    await fs.mkdir(path.join(workspaceRoot, SC), { recursive: true });
+    await fs.symlink('../shared/data.csv', path.join(workspaceRoot, 'asn1/startercode/data.csv'));
+    await put('asn1/scripts/run.sh', 'old');
+    mockDownloadContent.mockResolvedValue({
+      'startercode/data.csv': Buffer.from('REMOTE'),
+      'scripts/run.sh': Buffer.from('new'),
+    });
+    const config = trusted(makeConfig(), { [SC]: 'OLD-SC', 'asn1/scripts': 'OLD-SCR' });
+    const run = await fullCheck(config);
+    expect(run.drift[0].partsDrift[0].trustDrops).toEqual([SC]);
+    const applied = await applyWith(config, run, action, { batch });
+    expect(applied.r.resolveContentDriftAction).toHaveBeenCalledTimes(1);
+    expect(applied.entry).toBeDefined();
+    expect(applied.entry?.content_state[SC]).toBe('OLD-SC');
+    expect(sourceOf(applied.entry)?.[SC]).toBeUndefined();
+    expect(await read('asn1/shared/data.csv')).toBe('LOCAL');
+    if (action === 'pull') {
+      expect(await read('asn1/scripts/run.sh')).toBe('new');
+      expect(sourceOf(applied.entry)?.['asn1/scripts']).toBe('container');
+    } else {
+      expect(await read('asn1/scripts/run.sh')).toBe('old');
+      expect(applied.entry?.content_state['asn1/scripts']).toBe('OLD-SCR');
+      expect(sourceOf(applied.entry)?.['asn1/scripts']).toBe('push');
+    }
+  });
+
+  it('S9: equal file link to a shared folder outside the part (inside the workspace) → compared, hash refreshed, source kept', async () => {
+    await put('shared/data.csv', 'SAME');
+    await put('asn1/startercode/a.py', 'same');
+    await fs.symlink('../../shared/data.csv', path.join(workspaceRoot, 'asn1/startercode/data.csv'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.py': Buffer.from('same'),
+      'startercode/data.csv': Buffer.from('SAME'),
+    });
+    const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
+    const run = await fullCheck(config);
+    expect(skipCodes(run)).toEqual([]);
+    expect(run.drift).toEqual([]);
+    const hash = await localHash(SC);
+    expect(run.refreshes).toEqual([expect.objectContaining({ stateKey: SC, hash })]);
+    const applied = await applyWith(config, run, 'pull', { batch: true });
+    expect(applied.result.hashesRefreshed).toBe(1);
+    expect(applied.entry?.content_state[SC]).toBe(hash);
+    expect(sourceOf(applied.entry)?.[SC]).toBe('container');
+    expect(await read('shared/data.csv')).toBe('SAME');
+  });
+
+  it('Review Focus 5: equal file link outside the part plus another drifted file → only the other file written, link untouched', async () => {
+    await put('shared/data.csv', 'SAME');
+    await put('asn1/startercode/a.py', 'old');
+    await fs.symlink('../../shared/data.csv', path.join(workspaceRoot, 'asn1/startercode/data.csv'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.py': Buffer.from('new'),
+      'startercode/data.csv': Buffer.from('SAME'),
+    });
+    const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
+    const run = await fullCheck(config);
+    expect(skipCodes(run)).toEqual([]);
+    expect(Object.keys(run.drift[0].partsDrift[0].remoteFiles)).toEqual(['startercode/a.py']);
+    const applied = await applyWith(config, run, 'pull', { batch: true });
+    expect(await read('asn1/startercode/a.py')).toBe('new');
+    expect(await fs.readlink(path.join(workspaceRoot, 'asn1/startercode/data.csv'))).toBe('../../shared/data.csv');
+    expect(applied.entry?.status).toBe('success');
+    expect(applied.entry?.content_state[SC]).toBe(await localHash(SC));
+    expect(sourceOf(applied.entry)?.[SC]).toBe('container');
+  });
+
+  it('S10b: file link to a shared folder with different bytes → skipped escapes_part, content_source dropped, exit 0', async () => {
+    await put('shared/data.csv', 'LOCAL');
+    await put('asn1/startercode/a.py', 'same');
+    await fs.symlink('../../shared/data.csv', path.join(workspaceRoot, 'asn1/startercode/data.csv'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.py': Buffer.from('same'),
+      'startercode/data.csv': Buffer.from('REMOTE'),
+    });
+    const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
+    const run = await fullCheck(config);
+    expect(skipCodes(run)).toContainEqual(expect.objectContaining({ path: 'startercode/data.csv', reason: 'escapes_part' }));
+    expect(run.drift[0].partsDrift[0].trustDrops).toEqual([SC]);
+    expect(run.refreshes).toEqual([]);
+    const applied = await applyWith(config, run, 'skip', { batch: false });
+    expect(applied.r.resolveContentDriftAction).not.toHaveBeenCalled();
+    expect(applied.result.skipped).toBe(0);
+    expect(applied.entry?.status).toBe('success');
+    expect(applied.entry?.content_state[SC]).toBe('OLD-SC');
+    expect(sourceOf(applied.entry)?.[SC]).toBeUndefined();
+    expect(await read('shared/data.csv')).toBe('LOCAL');
+  });
+
+  it('a pull whose only effect is a dropped source reports applied (vocareum.yaml changed), not no-op', async () => {
+    await put('asn1/shared/data.csv', 'LOCAL');
+    await fs.mkdir(path.join(workspaceRoot, SC), { recursive: true });
+    await fs.symlink('../shared/data.csv', path.join(workspaceRoot, 'asn1/startercode/data.csv'));
+    mockDownloadContent.mockResolvedValue({ 'startercode/data.csv': Buffer.from('REMOTE') });
+    const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
+    const applied = await applyWith(config, await fullCheck(config), 'skip', { batch: false });
+    expect(applied.result.sourcesDropped).toBe(1);
+    expect(pullResultToOutcome(applied.result, { hasFindings: applied.result.skipped > 0, failures: 0 }))
+      .toEqual({ result: 'applied', category: undefined });
+  });
+
+  it('D8: a directory link out of the part with equal bytes is compared: no skip, hash refreshed, no drift', async () => {
+    await put('shared/dir/x.txt', 'SAME');
+    await put('asn1/startercode/a.py', 'same');
+    await fs.symlink('../../shared/dir', path.join(workspaceRoot, 'asn1/startercode/sub'));
+    mockDownloadContent.mockResolvedValue({
+      'startercode/a.py': Buffer.from('same'),
+      'startercode/sub/x.txt': Buffer.from('SAME'),
+    });
+    const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
+    const run = await fullCheck(config);
+    expect(skipCodes(run)).toEqual([]);
+    expect(run.refreshes).toEqual([expect.objectContaining({ stateKey: SC })]);
+    expect(run.drift).toEqual([]);
+  });
+
+  it('#12: a post-apply rehash refused by a link keeps the stored hash and drops the source', async () => {
+    await put('asn1/startercode/a.py', 'old');
+    await fs.symlink('nonexistent', path.join(workspaceRoot, 'asn1/startercode/broken'));
+    mockDownloadContent.mockResolvedValue({ 'startercode/a.py': Buffer.from('new') });
+    const config = trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' });
+    const run = await driftCheck(config);
+    const applied = await applyDrift(config, run);
+    expect(await read('asn1/startercode/a.py')).toBe('new');
+    expect(applied.entry?.content_state[SC]).toBe('OLD-SC');
+    expect(sourceOf(applied.entry)?.[SC]).toBeUndefined();
+    expect(applied.result.sourcesDropped).toBe(1);
+  });
+
+  it('inspection JSON has no trustDrops', async () => {
+    await put('asn1/shared/data.csv', 'LOCAL');
+    await fs.mkdir(path.join(workspaceRoot, SC), { recursive: true });
+    await fs.symlink('../shared/data.csv', path.join(workspaceRoot, 'asn1/startercode/data.csv'));
+    mockDownloadContent.mockResolvedValue({ 'startercode/data.csv': Buffer.from('REMOTE') });
+    const run = await fullCheck(trusted(makeConfig(['startercode']), { [SC]: 'OLD-SC' }));
+    expect(run.drift[0].partsDrift[0].trustDrops).toEqual([SC]);
+    const doc = serializePullInspection({ orphans: [], stale: [], settingsDrift: [], contentDrift: run.drift }) as
+      { contentDrift: Array<{ partsDrift: Array<Record<string, unknown>> }> };
+    expect(doc.contentDrift[0].partsDrift[0]).not.toHaveProperty('trustDrops');
+    expect(JSON.stringify(doc)).not.toContain('trustDrops');
   });
 });

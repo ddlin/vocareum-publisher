@@ -74,7 +74,8 @@ describe('scanLocalContent', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(tempDir, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: tempDir },
     );
     const config = makeConfig({
       publish_history: [{
@@ -97,7 +98,8 @@ describe('scanLocalContent', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(tempDir, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: tempDir },
     );
     const config = makeConfig({
       publish_history: [{
@@ -122,7 +124,8 @@ describe('scanLocalContent', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(tempDir, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: tempDir },
     );
     const config = makeConfig({
       publish_history: [{
@@ -182,7 +185,8 @@ describe('scanLocalContent', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(tempDir, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: tempDir },
     );
     const config = makeConfig({
       publish_history: [{
@@ -469,7 +473,7 @@ describe('scanLocalContent', () => {
 
   it('a real hash (a later complete pull) unblocks the directory', async () => {
     const key = path.join('lab1', 'part1', 'startercode');
-    const hash = await calculateDirectoryHash(path.join(tempDir, key), []);
+    const hash = await calculateDirectoryHash(path.join(tempDir, key), [], { workspaceRoot: tempDir });
     const { changedDirs, blockedDirs } = await detectChangedDirectories(
       'lab1', 'part1', ['startercode'],
       { timestamp: '2026-06-02T00:00:00Z', commit_sha: 'abc', published_by: 'test', status: 'success', content_state: { [key]: hash } },
@@ -522,7 +526,8 @@ describe('scanLocalContent', () => {
     const key = path.join('lab1', 'part1', 'startercode');
     const hash = await calculateDirectoryHash(
       path.join(tempDir, key),
-      ['.gitkeep', '**/.gitkeep']
+      ['.gitkeep', '**/.gitkeep'],
+      { workspaceRoot: tempDir },
     );
     const config = makeConfig({
       publish_history: [
@@ -583,5 +588,100 @@ describe('assertConfinedToWorkspace', () => {
   it('rejects lexical traversal above the workspace', async () => {
     await expect(assertConfinedToWorkspace(tempDir, path.join('..', 'escape')))
       .rejects.toThrow(/escapes the workspace/);
+  });
+});
+
+describe('scanLocalContent: symlink diagnostics (#34, S13)', () => {
+  let root: string;
+  let outside: string;
+
+  function config(history: boolean, dirs: Array<'startercode' | 'scripts'> = ['startercode', 'scripts']): Config {
+    return {
+      version: '1.0',
+      vocareum: {
+        org_id: '1', course_id: '2', template_assignment_ids: [], templates: [],
+        api_base_url: 'https://api.vocareum.com', excluded_assignments: [],
+      },
+      assignments: [{
+        assignment_id: 'asn-1', name: 'Lab 1', path: 'lab1', create_from_template: false, settings: {},
+        parts: [{ part_id: 'part-1', path: 'part1', directories: dirs, settings: {} }],
+      }],
+      publish_history: history
+        ? [{ timestamp: 't', commit_sha: 'c', published_by: 'u', status: 'success', content_state: {} }]
+        : [],
+    } as unknown as Config;
+  }
+
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'voc-scan-sym-'));
+    outside = await fs.mkdtemp(path.join(os.tmpdir(), 'voc-scan-out-'));
+    const part = path.join(root, 'lab1', 'part1');
+    await fs.mkdir(path.join(part, 'startercode'), { recursive: true });
+    await fs.mkdir(path.join(part, 'scripts'), { recursive: true });
+    await fs.mkdir(path.join(root, 'shared'), { recursive: true });
+    await fs.writeFile(path.join(root, 'shared', 'a.txt'), 'a');
+    await fs.writeFile(path.join(part, 'scripts', 'run.sh'), 'x');
+    // startercode follows an in-workspace link; scripts holds a link out.
+    await fs.symlink(path.join(root, 'shared'), path.join(part, 'startercode', 'shared'));
+    await fs.symlink(outside, path.join(part, 'scripts', 'bad'));
+    await fs.writeFile(path.join(root, 'vocareum.yaml'), 'x');
+  });
+
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(outside, { recursive: true, force: true });
+  });
+
+  for (const history of [true, false]) {
+    it(`S13 ${history ? 'with' : 'without'} history: followed link and refused directory are reported`, async () => {
+      const result = await scanLocalContent(config(history), root, path.join(root, 'vocareum.yaml'));
+      const dirs = result.assignments[0].parts[0].directories;
+      expect(dirs.find((d) => d.directory === 'scripts')?.status).toBe('error');
+      expect(dirs.find((d) => d.directory === 'startercode')?.status).toBe(history ? 'needs_publish' : 'unknown');
+      const followed = result.diagnostics.filter((d) => d.code === 'symlink_followed');
+      expect(followed).toHaveLength(1);
+      expect(followed[0].level).toBe('warn');
+      expect(followed[0].data).toMatchObject({
+        assignment: 'Lab 1', part: 'part1', directory: 'startercode', path: 'shared',
+      });
+      // Status uploads nothing: its message says what a push would do.
+      expect(followed[0].message).toContain('push would upload a copy of');
+      expect(followed[0].message).toContain('if this directory is pushed');
+      expect(followed[0].message).not.toContain('will receive');
+      const blocked = result.diagnostics.filter((d) => d.code === 'directory_blocked');
+      expect(blocked).toHaveLength(1);
+      expect(blocked[0].level).toBe('error');
+      expect(blocked[0].data).toEqual({
+        part_id: 'part-1', directory: 'scripts', reason: 'symlink', detail: 'outside: bad',
+      });
+      expect(blocked[0].message).toContain('Not pushing');
+    });
+  }
+
+  it('one symlink_followed per (assignment, part, directory, path), even for two parts sharing a path', async () => {
+    const cfg = config(true, ['startercode']);
+    cfg.assignments[0].parts.push({ ...cfg.assignments[0].parts[0], part_id: 'part-2' });
+    const result = await scanLocalContent(cfg, root, path.join(root, 'vocareum.yaml'));
+    expect(result.diagnostics.filter((d) => d.code === 'symlink_followed')).toHaveLength(1);
+  });
+
+  it('a part path linked outside the workspace errors each directory with outside: ., not the part as a whole', async () => {
+    await fs.rm(path.join(root, 'lab1', 'part1'), { recursive: true });
+    await fs.mkdir(path.join(outside, 'startercode'), { recursive: true });
+    await fs.mkdir(path.join(outside, 'scripts'), { recursive: true });
+    await fs.symlink(outside, path.join(root, 'lab1', 'part1'));
+    const result = await scanLocalContent(config(true), root, path.join(root, 'vocareum.yaml'));
+    const part = result.assignments[0].parts[0];
+    expect(part.directories.map((d) => d.status)).toEqual(['error', 'error']);
+    const blocked = result.diagnostics.filter((d) => d.code === 'directory_blocked');
+    expect(blocked.map((d) => d.data.detail)).toEqual(['outside: .', 'outside: .']);
+  });
+
+  it('a lexically escaping part path stays a part-level error without per-directory diagnostics', async () => {
+    const cfg = config(true);
+    cfg.assignments[0].parts[0].path = '../../elsewhere';
+    const result = await scanLocalContent(cfg, root, path.join(root, 'vocareum.yaml'));
+    expect(result.assignments[0].parts[0].status).toBe('error');
+    expect(result.diagnostics).toEqual([]);
   });
 });

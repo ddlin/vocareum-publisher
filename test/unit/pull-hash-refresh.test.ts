@@ -40,8 +40,8 @@ vi.mock('../../src/utils/files', async () => {
   const actual = await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files');
   return {
     ...actual,
-    calculateDirectoryHash: async (dir: string, excludes?: string[]): Promise<string> => {
-      const real = await actual.calculateDirectoryHash(dir, excludes);
+    calculateDirectoryHash: async (dir: string, excludes: string[], follow: FollowOptions): Promise<string> => {
+      const real = await actual.calculateDirectoryHash(dir, excludes, follow);
       hashHook.calls++;
       callLog.push(`hash:${dir}`);
       return hashHook.fn ? hashHook.fn(dir, hashHook.calls, real) : real;
@@ -59,6 +59,7 @@ import { NonInteractivePrompter } from '../../src/core/services/context';
 import type { PullContext } from '../../src/core/services/context';
 import type { LockedSession } from '../../src/core/session';
 import { calculateDirectoryHash } from '../../src/utils/files';
+import type { FollowOptions } from '../../src/utils/upload-tree';
 
 const canChmod = process.platform !== 'win32' && process.getuid?.() !== 0;
 const HASHING = ['.gitkeep', '**/.gitkeep', 'venv'];
@@ -173,8 +174,8 @@ async function setupVenv(): Promise<{ withVenv: string; withoutVenv: string }> {
   await put('asn1/data/venv/bin/python', 'PYTHON');
   mockDownloadContent.mockResolvedValue({ 'data/a.txt': Buffer.from('same') });
   const dir = abs('asn1/data');
-  const withVenv = await calculateDirectoryHash(dir, ['.gitkeep', '**/.gitkeep']);
-  const withoutVenv = await calculateDirectoryHash(dir, HASHING);
+  const withVenv = await calculateDirectoryHash(dir, ['.gitkeep', '**/.gitkeep'], { workspaceRoot });
+  const withoutVenv = await calculateDirectoryHash(dir, HASHING, { workspaceRoot });
   hashHook.calls = 0;
   callLog.length = 0;
   return { withVenv, withoutVenv };
@@ -279,8 +280,8 @@ describe('hash refresh: service', () => {
   it('directory removed between check and apply → no refresh, even when its checked hash is the empty digest', async () => {
     await put('asn1/data/venv/bin/python', 'PYTHON');
     mockDownloadContent.mockResolvedValue({});
-    const empty = await calculateDirectoryHash(abs('asn1/data'), HASHING);
-    expect(empty).toBe(await calculateDirectoryHash(abs('asn1/nowhere'), HASHING));
+    const empty = await calculateDirectoryHash(abs('asn1/data'), HASHING, { workspaceRoot });
+    expect(empty).toBe(await calculateDirectoryHash(abs('asn1/nowhere'), HASHING, { workspaceRoot }));
     const config = makeConfig({ state: { [KEY]: 'stale-hash-with-venv' } });
     const { inspection } = await inspect(config);
     expect(inspection.hashRefresh?.map((r) => r.hash)).toEqual([empty]);
@@ -389,16 +390,17 @@ describe('hash refresh: service', () => {
     expect(inspection.hashRefresh).toEqual([]);
   });
 
-  it('#30: a local symlink with the same content is still skipped: hashes ignore symlinks, so no refresh', async () => {
+  it('S9 (#30 updated): a local symlink with the same content is compared, not skipped: hashes follow links, so the refresh proceeds', async () => {
     const { withVenv } = await setupVenv();
     await put('asn1/target.txt', 'T');
     await fs.symlink('../target.txt', abs('asn1/data/linked.txt'));
     mockDownloadContent.mockResolvedValue({ 'data/a.txt': Buffer.from('same'), 'data/linked.txt': Buffer.from('T') });
     const { inspection, events } = await inspect(makeConfig({ state: { [KEY]: withVenv } }));
     expect(inspection.contentDrift).toEqual([]);
-    expect(events.events.filter((e) => e.code === 'symlink_skipped').map((e) => e.data))
-      .toEqual([expect.objectContaining({ path: 'data/linked.txt', reason: 'local_symlink' })]);
-    expect(inspection.hashRefresh).toEqual([]);
+    expect(events.events.filter((e) => e.code === 'symlink_skipped')).toEqual([]);
+    const followed = await calculateDirectoryHash(abs('asn1/data'), HASHING, { workspaceRoot, assignmentPath: 'asn1' });
+    hashHook.calls = 0;
+    expect(inspection.hashRefresh).toEqual([expect.objectContaining({ stateKey: KEY, hash: followed })]);
   });
 
   it('a dangling local symlink is ignored by the comparison (as before) but blocks the refresh', async () => {
@@ -464,7 +466,7 @@ describe('hash refresh: service', () => {
     const run = await inspectAndApply(makeConfig({ state: { [KEY]: withVenv } }), resolver('pull'));
     expect(run.result.contentPulled).toBe(1);
     expect(run.result.hashesRefreshed).toBe(0);
-    expect(storedState(run.update)?.[KEY]).toBe(await calculateDirectoryHash(abs('asn1/data'), HASHING));
+    expect(storedState(run.update)?.[KEY]).toBe(await calculateDirectoryHash(abs('asn1/data'), HASHING, { workspaceRoot }));
   });
 
   it('stillIncompleteDirectories behaviour unchanged', async () => {
@@ -538,6 +540,7 @@ describe('hash refresh: command projection', () => {
     const applied: PullResult = {
       imported: 0, excluded: 0, skipped: 0, removed: 0, reset: 0, settingsPulled: 0, contentPulled: 0,
       filesNotDownloaded: 0, filesNotWritten: 0, directoriesNotRead: 0, importsFailed: 0, hashesRefreshed: 1,
+      directoriesNotSynced: 0, sourcesDropped: 0,
     };
     expect(pullResultToOutcome(applied, { hasFindings: false, failures: 0 }))
       .toEqual({ result: 'applied', category: undefined });

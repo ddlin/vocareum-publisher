@@ -288,9 +288,9 @@ describe('pull exclude_patterns: content drift check', () => {
     const update = await applyDrift(makeConfig(['venv']), run);
     const state = update.mock.calls[0][0].publish_history[0].content_state as Record<string, string>;
     const dataDir = path.join(workspaceRoot, 'asn1', 'data');
-    const expected = await calculateDirectoryHash(dataDir, ['.gitkeep', '**/.gitkeep', 'venv']);
+    const expected = await calculateDirectoryHash(dataDir, ['.gitkeep', '**/.gitkeep', 'venv'], { workspaceRoot });
     expect(state[path.join('asn1', 'data')]).toBe(expected);
-    expect(expected).not.toBe(await calculateDirectoryHash(dataDir, ['.gitkeep', '**/.gitkeep']));
+    expect(expected).not.toBe(await calculateDirectoryHash(dataDir, ['.gitkeep', '**/.gitkeep'], { workspaceRoot }));
   });
 });
 
@@ -335,9 +335,9 @@ describe('pull exclude_patterns: import', () => {
     expect(result.imported).toBe(1);
     const state = update.mock.calls[0][0].publish_history[0].content_state as Record<string, string>;
     const dataDir = path.join(workspaceRoot, 'target', 'data');
-    const expected = await calculateDirectoryHash(dataDir, ['.gitkeep', '**/.gitkeep', 'venv']);
+    const expected = await calculateDirectoryHash(dataDir, ['.gitkeep', '**/.gitkeep', 'venv'], { workspaceRoot });
     expect(state[path.join('target', 'data')]).toBe(expected);
-    expect(expected).not.toBe(await calculateDirectoryHash(dataDir, ['.gitkeep', '**/.gitkeep']));
+    expect(expected).not.toBe(await calculateDirectoryHash(dataDir, ['.gitkeep', '**/.gitkeep'], { workspaceRoot }));
   });
 
   it.runIf(canChmod)('--skip-content reuse never opens an excluded tree', async () => {

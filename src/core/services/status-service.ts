@@ -111,7 +111,10 @@ export async function inspectStatus(ctx: StatusContext, opts: InspectStatusOptio
   let summary: LocalScanResult['summary'] = emptySummary;
 
   if (opts.scanContent === true) {
-    const scan = await scanLocalContent(config, workspaceRoot);
+    const scan = await scanLocalContent(config, workspaceRoot, configPath);
+    for (const d of scan.diagnostics) {
+      ctx.events.emit({ level: d.level, code: d.code, message: d.message, data: d.data });
+    }
     assignments = scan.assignments;
     summary = scan.summary;
   }

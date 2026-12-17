@@ -11,6 +11,10 @@ import type { LockedSession } from '../../src/core/session';
 import { CollectingEventSink } from '../../src/core/services/event-sink';
 import { NonInteractivePrompter } from '../../src/core/services/context';
 import { PUSH_INCOMPLETE_MARKER } from '../../src/core/local-scan';
+import { hashFileMap } from '../../src/utils/files';
+
+const README_HASH = hashFileMap({ 'readme.md': Buffer.from('hello') });
+const KEEP_HASH = hashFileMap({ 'keep.py': Buffer.from('keep') });
 
 const {
   reconcileMock,
@@ -60,14 +64,24 @@ vi.mock('../../src/core/reconciler', () => ({
   displayPlan: displayPlanMock,
 }));
 
-// utils/files: mock readFile (for configDigest) and calculateDirectoryHash
-// (fallback for create actions that have no reconciler-computed dirHashes).
-vi.mock('../../src/utils/files', () => ({
+// utils/files: mock readFile (for configDigest). Planned directories carry
+// the reconciler's dirHashes; planPush never hashes on its own (#34).
+vi.mock('../../src/utils/files', async () => ({
   pathExists: vi.fn().mockResolvedValue(true),
   readFile: vi.fn().mockResolvedValue('mock-config-yaml-content'),
   ensureDirectory: vi.fn().mockResolvedValue(undefined),
   readDirectory: vi.fn().mockResolvedValue({}),
   calculateDirectoryHash: vi.fn().mockResolvedValue('mock-dir-hash'),
+  // Real: execution compares the hash of its re-walk with the plan's (#34).
+  hashFileMap: (await vi.importActual<typeof import('../../src/utils/files')>('../../src/utils/files')).hashFileMap,
+}));
+
+// Execution re-walks each planned directory with the follow-aware walker
+// (#34); it sees the local tree the tests give readDirectoryMock.
+vi.mock('../../src/utils/upload-tree', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/utils/upload-tree')>()),
+  readUploadTree: async (dir: string, excludes: string[]) =>
+    ({ files: (await readDirectoryMock(dir, excludes)) ?? {}, followed: [] }),
 }));
 
 vi.mock('../../src/api/assignments', () => ({
@@ -719,6 +733,9 @@ describe('publish', () => {
               part: assignment.parts[0],
               contentChanged: true,
               changedDirectories: ['docs'],
+              // The reconciler hashes every planned directory (#34); execution's
+              // re-walk (readDirectoryMock below) must find the same bytes.
+              dirHashes: { docs: README_HASH },
               metadataChanged: true,
               reason: 'Content and settings changed',
             },
@@ -824,6 +841,9 @@ describe('publish', () => {
               part: assignment.parts[0],
               contentChanged: true,
               changedDirectories: ['docs'],
+              // The reconciler hashes every planned directory (#34); execution's
+              // re-walk (readDirectoryMock below) must find the same bytes.
+              dirHashes: { docs: README_HASH },
               metadataChanged: true,
               reason: 'Content and settings changed',
             },
@@ -921,6 +941,9 @@ describe('publish', () => {
               part: assignment.parts[0],
               contentChanged: true,
               changedDirectories: ['docs'],
+              // The reconciler hashes every planned directory (#34); execution's
+              // re-walk (readDirectoryMock below) must find the same bytes.
+              dirHashes: { docs: README_HASH },
               metadataChanged: true,
               reason: 'Content and settings changed',
             },
@@ -1887,7 +1910,8 @@ describe('executePush intent authority', () => {
         parts: [{
           partId: 'p1',
           path: 'part1',
-          contentHashes: { startercode: 'intent-hash' },
+          // The hash of what execution's re-walk finds (keep.py), or it refuses.
+          contentHashes: { startercode: KEEP_HASH },
           deletePaths: ['startercode/approved.py'],
         }],
       }],
@@ -1896,7 +1920,7 @@ describe('executePush intent authority', () => {
       intent,
       preconditions: {
         configDigest: 'config-hash',
-        contentHashes: { 'lab1/part1/startercode': 'intent-hash' },
+        contentHashes: { 'lab1/part1/startercode': KEEP_HASH },
         assignmentIds: ['a1'],
         partIds: ['p1'],
         remoteAssumptions: [{
